@@ -1,0 +1,24 @@
+[Unit]
+Description=Learning Platform (Xuexitong) MCP - local HTTP
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+Group=ubuntu
+WorkingDirectory=/opt/mcp/xuexitong-cli
+ExecStart=/opt/mcp/xuexitong-cli/.venv/bin/python /opt/mcp/xuexitong-cli/deploy/run_http.py
+Environment=PYTHONUNBUFFERED=1
+Environment=XXT_MCP_PORT=18740
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=true
+ProtectHome=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/opt/mcp/xuexitong-cli
+
+[Install]
+WantedBy=multi-user.target

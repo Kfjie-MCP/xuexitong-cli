@@ -1,0 +1,30 @@
+[Unit]
+Description=Learning Platform Xuexitong OAuth Gateway for ChatGPT
+Requires=xuexitong-mcp.service
+After=network-online.target xuexitong-mcp.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+Group=ubuntu
+WorkingDirectory=/opt/mcp/xuexitong-cli/deploy/gateway
+ExecStart=/usr/local/bin/node /opt/mcp/xuexitong-cli/deploy/gateway/src/index.mjs
+EnvironmentFile=/opt/mcp/xuexitong-cli/.env
+Environment=UPSTREAM_URL=http://127.0.0.1:18740
+Environment=PORT=18741
+Environment=MCP_TOKEN_FILE=/var/lib/xuexitong-mcp-auth/password
+Environment=OAUTH_DATABASE=/var/lib/xuexitong-mcp-auth/oauth.sqlite
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+StateDirectory=xuexitong-mcp-auth
+StateDirectoryMode=0700
+ReadWritePaths=/var/lib/xuexitong-mcp-auth
+
+[Install]
+WantedBy=multi-user.target
