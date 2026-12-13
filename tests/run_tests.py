@@ -1082,7 +1082,12 @@ if __name__ == "__main__":
     # 两个独立测试文件（assistant 侧 / weekgrid 侧）一并串跑
     import subprocess
     here = os.path.dirname(os.path.abspath(__file__))
-    for extra in ("test_assistant.py", "test_weekgrid.py"):
+    for extra in ("test_assistant.py", "test_weekgrid.py", "test_classroom_activities.py",
+                  "test_near_tasks.py", "test_chapter_tasks.py",
+                  "test_notice_content.py", "test_homework_v2.py",
+                  "test_material_native.py", "test_toolkit.py", "test_material_text.py",
+                  "test_material_chunks.py", "test_native_fullfile.py",
+                  "test_exam_review.py"):
         r = subprocess.run([sys.executable, os.path.join(here, extra)])
         rc = rc or r.returncode
     sys.exit(rc)

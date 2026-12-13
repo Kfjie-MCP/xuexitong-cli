@@ -559,24 +559,11 @@ class ChaoxingClient:
         return self._courses_cache
 
     def find_course(self, keyword: str) -> dict | None:
-        """按课名关键词匹配一门课（精确同名优先，否则取第一个包含者）。
-
-        注意必须先扫精确、再扫包含：若单循环无 break 一路扫到底，
-        best 会被后面的命中覆盖，多门课同名时返回最后一门而非第一门
-        （旧版单文件版就带着这个 bug，v1.1.0 修复）。
-        空串/纯空白直接返回 None——空串包含匹配永真会静默选中第一门课。
-        """
-        kw = str(keyword or "").strip()
-        if not kw:
+        """安全选择唯一课程：精确名称优先，重名时要求 clazzid 指定。"""
+        from .course_resolver import choose_course
+        if not str(keyword or "").strip():
             return None
-        courses = self.fetch_courses()
-        for c in courses:
-            if kw == c["name"]:
-                return c
-        for c in courses:
-            if kw in c["name"]:
-                return c
-        return None
+        return choose_course(self.fetch_courses(), keyword)
 
     def fetch_course_page(self, c: dict) -> str:
         """课程中间页 HTML（stucoursemiddle），含 enc/openc/workEnc 等隐藏域。"""
@@ -747,14 +734,15 @@ class ChaoxingClient:
         return not _is_antispider_text(r.text)
 
     def download_material(self, c: dict, data_id: int, save_dir: str,
-                          filename: str = "") -> dict:
-        """流式下载资料文件，返回 {path, size}。
+                          filename: str = "",
+                          max_file_bytes: int = 512 * 1024 * 1024) -> dict:
+        """只读 GET 下载资料区原文件：限定受信任 CDN、流式限容、临时文件原子提交。"""
+        import tempfile
+        import time as _t
+        from urllib.parse import urljoin
+        from .chapter_resources import _validate_url
 
-        流程：downloadData 拿 302 签名 URL → 带 pan-yz Referer 请求 CDN
-        （缺 Referer 会 403）→ 边下边写盘，不把大文件整个读进内存。
-        学习通反爬（9010）拦截时抛 RuntimeError，提示里带人工验证码
-        解除路径（fetch_antispider_captcha / submit_antispider_captcha）。
-        """
+        limit = max(1, min(512 * 1024 * 1024, int(max_file_bytes)))
         r = self.get(URL_DOWNLOAD, params={
             "dataId": data_id, "classId": c["clazzid"], "cpi": c["cpi"],
             "courseId": c["courseid"], "ut": "s"}, allow_redirects=False)
@@ -764,36 +752,63 @@ class ChaoxingClient:
         if not cdn:
             raise RuntimeError("下载接口未返回 CDN 地址")
         if is_antispider_location(cdn):
-            raise RuntimeError(
-                "触发学习通反爬拦截（9010）：下载操作被要求人机验证。"
-                "解除方式：调用 fetch_antispider_captcha 取验证码图片，"
-                "人工识读后 submit_antispider_captcha(四位码)，再重试下载")
-        os.makedirs(save_dir, exist_ok=True)
-        cd = ""
-        total = 0
-        import time as _t
-        for attempt in (1, 2):   # CDN 偶发 202（限流）——歇一下重试一次
-            with self.session.get(cdn, headers={"Referer": "https://pan-yz.chaoxing.com/"},
-                                  stream=True, timeout=DOWNLOAD_TIMEOUT) as r2:
-                if r2.status_code == 200:
-                    cd = r2.headers.get("Content-Disposition", "")
-                    fname = filename or parse_cd_filename(cd) or f"{data_id}.bin"
-                    path = os.path.join(save_dir, sanitize_filename(fname))
-                    with open(path, "wb") as f:
-                        for chunk in r2.iter_content(chunk_size=65536):
-                            if chunk:
-                                f.write(chunk)
-                                total += len(chunk)
-                    return {"path": path, "size": total}
-                if _is_antispider_text(r2.text[:2000]):
-                    raise RuntimeError(
-                        "触发学习通反爬拦截（9010）：下载操作被要求人机验证。"
-                        "解除方式：调用 fetch_antispider_captcha 取验证码图片，"
-                        "人工识读后 submit_antispider_captcha(四位码)，再重试下载")
+            raise RuntimeError("学习通要求人工解除验证码（9010）；不会自动识别或跳过验证")
+        cdn = _validate_url(cdn)
+
+        os.makedirs(save_dir, mode=0o700, exist_ok=True)
+        for attempt in (1, 2):  # CDN 偶发 202：仅有限重试
+            url = cdn
+            for redirect in range(4):
+                with self.session.get(
+                    url, headers={"Referer": "https://pan-yz.chaoxing.com/"},
+                    stream=True, allow_redirects=False, timeout=DOWNLOAD_TIMEOUT,
+                ) as response:
+                    if response.status_code in (301, 302, 303, 307, 308):
+                        location = response.headers.get("Location")
+                        if not location:
+                            raise RuntimeError("CDN 重定向没有目标地址")
+                        if is_antispider_location(location):
+                            raise RuntimeError("学习通要求人工验证码（9010）")
+                        url = _validate_url(urljoin(url, location))
+                        continue
+                    if response.status_code == 202 and attempt == 1:
+                        break
+                    if response.status_code != 200:
+                        raise RuntimeError(f"CDN 下载失败：HTTP {response.status_code}")
+                    if "text/html" in response.headers.get("Content-Type", "").lower():
+                        raise RuntimeError("资料下载返回 HTML，可能是登录或验证页面")
+                    announced = int(response.headers.get("Content-Length") or 0)
+                    if announced > limit:
+                        raise RuntimeError(f"文件超过 {limit} 字节传输上限")
+                    disposition = response.headers.get("Content-Disposition", "")
+                    name = sanitize_filename(
+                        filename or parse_cd_filename(disposition) or f"{data_id}.bin"
+                    )
+                    destination = os.path.join(save_dir, name)
+                    fd, temp_path = tempfile.mkstemp(prefix=".material-", suffix=".part",
+                                                      dir=save_dir)
+                    total = 0
+                    try:
+                        with os.fdopen(fd, "wb") as output:
+                            for chunk in response.iter_content(chunk_size=65536):
+                                if chunk:
+                                    total += len(chunk)
+                                    if total > limit:
+                                        raise RuntimeError(f"文件超过 {limit} 字节传输上限")
+                                    output.write(chunk)
+                        if not total:
+                            raise RuntimeError("课程资料下载为空")
+                        os.replace(temp_path, destination)
+                    finally:
+                        if os.path.exists(temp_path):
+                            os.unlink(temp_path)
+                    return {"path": destination, "size": total, "filename": name}
+            else:
+                raise RuntimeError("课程资料 CDN 重定向次数过多")
             if attempt == 1:
                 _t.sleep(1.5)
-        raise RuntimeError(f"CDN 下载失败: HTTP {r2.status_code}（连试两次；"
-                           f"可能被限流，稍后再试）")
+        raise RuntimeError("CDN 连续返回 HTTP 202，稍后再试")
+
 
     def fetch_homework(self, c: dict, refresh: bool = False) -> dict:
         """作业列表：{progress: (done,total)|None,
@@ -812,10 +827,12 @@ class ChaoxingClient:
         openc = hidden_value(page, "openc")
         page_enc = hidden_value(page, "enc")
         if not work_enc:
-            raise RuntimeError(
-                "课程页未生成作业签名（workEnc），可能未开放作业功能；"
-                "同名多班时可加 --clazzid 指定另一班（CLI），"
-                "或换更完整的课名重试")
+            # 2026 课程新版作业列表不再提供 workEnc，但 /work/getAllWork
+            # 仍能列出已完成/待提交作业。只做 GET 协议回退。
+            from .homework_v2 import fetch_new_homework_list
+            result = fetch_new_homework_list(self, c)
+            self._hw_cache[key] = (now, result)
+            return result
         r = self.get(URL_WORKLIST, params={
             "courseId": c["courseid"], "classId": c["clazzid"], "cpi": c["cpi"],
             "ut": "s", "openc": openc, "enc": work_enc,
@@ -846,6 +863,11 @@ class ChaoxingClient:
         if not 1 <= index <= len(items):
             raise IndexError(f"作业序号越界：该课程共 {len(items)} 份作业")
         item = items[index - 1]
+        if item.get("source") == "vc1":
+            from .homework_v2 import read_reviewed_homework
+            detail = read_reviewed_homework(self, item)
+            detail["index"] = index
+            return detail
         if not item["url"].startswith("http"):
             raise RuntimeError("该作业无详情链接（可能未开放）")
         detail = parse_homework_detail(self.get(item["url"]).text)
@@ -898,8 +920,15 @@ class ChaoxingClient:
                 row = {"course": co["name"], "title": it["title"],
                        "status": it["status"] or "未知",
                        "url": it["url"] if it["url"].startswith("http") else "",
-                       "deadline": None, "deadline_dt": None}
-                if it["url"].startswith("http"):
+                       "deadline": it.get("deadline") or None, "deadline_dt": None}
+                if row["deadline"]:
+                    try:
+                        row["deadline_dt"] = datetime.strptime(
+                            row["deadline"], "%Y-%m-%d %H:%M")
+                    except ValueError:
+                        row["deadline_dt"] = nearest_datetime_for(
+                            row["deadline"], today)
+                if not row["deadline"] and it["url"].startswith("http"):
                     try:
                         detail = parse_homework_detail(self.get(it["url"]).text)
                         row["deadline"] = detail["deadline"]
@@ -907,7 +936,7 @@ class ChaoxingClient:
                             row["deadline_dt"] = nearest_datetime_for(
                                 detail["deadline"], today)
                     except Exception:
-                        pass  # 详情页拉不到就标记"截止未知"，不中断看板
+                        pass  # 详情页失败时保留列表截止信息；不误判为没有作业
                 rows.append(row)
 
         def sort_key(r: dict):

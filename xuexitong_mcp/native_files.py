@@ -12,12 +12,24 @@ from mcp.types import CallToolResult, ResourceLink, TextContent
 
 from .chapter_resources import _CACHE_DIR, _OID, _clean_filename
 
-_MAX_NATIVE_BYTES = 20 * 1024 * 1024
+# 依据 ChatGPT 文档/演示文稿上传限制；MCP 客户端实际接收能力须另行验证。
+_MAX_NATIVE_BYTES = 512 * 1024 * 1024
+_MAX_SPREADSHEET_BYTES = 50 * 1024 * 1024
+_MAX_IMAGE_BYTES = 20 * 1024 * 1024
 _MIME_TYPES = {
     ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
     ".pdf": "application/pdf",
     ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
     ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    ".ppt": "application/vnd.ms-powerpoint",
+    ".doc": "application/msword",
+    ".xls": "application/vnd.ms-excel",
+    ".py": "text/x-python",
+    ".ipynb": "application/x-ipynb+json",
+    ".zip": "application/zip",
+    ".html": "text/html",
+    ".xml": "application/xml",
+    ".rtf": "application/rtf",
     ".txt": "text/plain",
     ".md": "text/markdown",
     ".csv": "text/csv",
@@ -34,6 +46,22 @@ _OPENXML_PARTS = {
 }
 
 
+_SPREADSHEET_EXTS = frozenset((".xlsx", ".xls", ".csv"))
+_IMAGE_EXTS = frozenset((".png", ".jpg", ".jpeg", ".webp"))
+
+
+def native_file_limit(filename: str) -> int:
+    """对齐 ChatGPT 文件类型上传规格，避免人为统一设成 20 MiB。"""
+    ext = Path(filename).suffix.lower()
+    if ext not in _MIME_TYPES:
+        raise ValueError("文件格式不支持：" + ext)
+    if ext in _SPREADSHEET_EXTS:
+        return _MAX_SPREADSHEET_BYTES
+    if ext in _IMAGE_EXTS:
+        return _MAX_IMAGE_BYTES
+    return _MAX_NATIVE_BYTES
+
+
 def _check_original_bytes(path: Path, ext: str, raw: bytes) -> None:
     """仅验证基础文件签名，绝不解析或重排幻灯片内容。"""
     if ext in _OPENXML_PARTS:
@@ -42,6 +70,14 @@ def _check_original_bytes(path: Path, ext: str, raw: bytes) -> None:
         with zipfile.ZipFile(path) as package:
             if _OPENXML_PARTS[ext] not in package.namelist():
                 raise ValueError("原始 Office 文件的格式与扩展名不符")
+    elif ext == ".zip" and not zipfile.is_zipfile(path):
+        raise ValueError("原始 ZIP 文件签名错误")
+    elif ext in (".ppt", ".doc", ".xls") and not raw.startswith(
+        b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
+    ):
+        raise ValueError("旧版 Office 文件头与扩展名不符")
+    elif ext == ".rtf" and not raw.startswith(b"{\\rtf"):
+        raise ValueError("原始 RTF 文件签名错误")
     elif ext == ".pdf" and not raw.startswith(b"%PDF-"):
         raise ValueError("原始 PDF 文件签名错误")
     elif ext == ".png" and not raw.startswith(b"\x89PNG\r\n\x1a\n"):
@@ -74,14 +110,21 @@ def build_native_file_result(
     if source.parent != cache or source.name != name:
         raise ValueError("禁止读取课程临时缓存目录以外的文件")
     size = source.stat().st_size
-    if size < 1 or size > _MAX_NATIVE_BYTES:
-        raise ValueError("原文件大小超出 MCP 原生文件传输上限（20 MiB）")
-    raw = source.read_bytes()
-    if len(raw) != size:
-        raise ValueError("原文件读取期间发生变化，请重新请求")
-    _check_original_bytes(source, suffix, raw)
+    limit = native_file_limit(name)
+    if size < 1 or size > limit:
+        raise ValueError(f"文件大小超过当前格式的传输上限（{limit // (1024 * 1024)} MiB）")
+    # 大 PPTX 可能数十/数百 MiB；签名与 SHA-256 按流处理，不全量载入内存。
+    digest = hashlib.sha256()
+    with source.open("rb") as handle:
+        header = handle.read(16)
+        _check_original_bytes(source, suffix, header)
+        handle.seek(0)
+        for part in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(part)
+    if source.stat().st_size != size:
+        raise ValueError("原文件校验期间发生变化，请重新请求")
     mime = _MIME_TYPES[suffix]
-    sha256 = hashlib.sha256(raw).hexdigest()
+    sha256 = digest.hexdigest()
     token = issue_download_ticket(name, size, sha256)
     uri = ("xuexitong-file:///attachments/" + suffix[1:] + "/" +
            token + "/" + quote(name, safe=""))
@@ -89,7 +132,8 @@ def build_native_file_result(
         type="text",
         text=f"原始课件已就绪：{name}（{size} 字节），SHA-256：{sha256}。"
              "本次工具响应已携带可直接交给 ChatGPT 的 MCP 原生文件引用，"
-             "客户端可以读取并实体化原始文件。请直接根据该文件回答用户的讲解、总结等请求；"
+             "客户端如支持 MCP resources/read，可直接获取完整原文件；"
+             "请优先根据完整原件回答，若客户端不能接收再使用按页读取；"
              "不要向用户输出内部资源 URI、服务器路径或要求用户自行下载。",
     )
     link = ResourceLink(

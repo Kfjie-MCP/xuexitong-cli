@@ -70,6 +70,18 @@ def _db():
                 items_json TEXT NOT NULL, scanned_at INTEGER NOT NULL,
                 PRIMARY KEY(course_id, clazz_id, cpi, chapter_id)
             );
+            CREATE TABLE IF NOT EXISTS material_files (
+                course_name TEXT NOT NULL,
+                course_id TEXT NOT NULL,
+                clazz_id TEXT NOT NULL,
+                cpi TEXT NOT NULL,
+                data_id INTEGER NOT NULL,
+                source_name TEXT NOT NULL,
+                cached_name TEXT NOT NULL,
+                seen_at INTEGER NOT NULL,
+                PRIMARY KEY(course_id, clazz_id, cpi, data_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_material_data ON material_files(data_id);
             CREATE TABLE IF NOT EXISTS download_tickets (
                 token_hash TEXT PRIMARY KEY,
                 filename TEXT NOT NULL,
@@ -285,8 +297,9 @@ def issue_download_ticket(filename: str, size: int, sha256: str) -> str:
     name = _clean_filename(filename)
     if name != filename or not name or "/" in name or "\\" in name:
         raise ValueError("下载文件名非法")
-    if size < 1 or size > 20 * 1024 * 1024:
-        raise ValueError("文件超出原生下载大小限制")
+    from .native_files import native_file_limit
+    if size < 1 or size > native_file_limit(name):
+        raise ValueError("文件超出该格式的原生传输大小限制")
     if len(sha256) != 64:
         raise ValueError("文件摘要错误")
     token = secrets.token_urlsafe(32)
@@ -327,7 +340,8 @@ def read_download_ticket(token: str, filename: str,
             raise ValueError("资源凭证无效或已过期")
         expected_size = record["size"]
         expected_hash = record["sha256"]
-    if expected_size < 1 or expected_size > 20 * 1024 * 1024:
+    from .native_files import native_file_limit
+    if expected_size < 1 or expected_size > native_file_limit(name):
         raise ValueError("资源大小不允许读取")
     root = Path(cache_root) if cache_root is not None else _CACHE_DIR
     root = root.resolve(strict=True)
@@ -352,6 +366,7 @@ def prune_index() -> None:
     with _db() as db:
         db.execute("DELETE FROM download_tickets WHERE expires<=?", (int(time.time()),))
         db.execute("DELETE FROM attachments WHERE seen_at<?", (cutoff,))
+        db.execute("DELETE FROM material_files WHERE seen_at<?", (cutoff,))
         cutoff_catalog = int(time.time()) - _CATALOG_TTL_SECONDS
         db.execute("DELETE FROM course_catalogs WHERE updated_at<?", (cutoff_catalog,))
         db.execute("DELETE FROM chapter_scans WHERE scanned_at<?", (cutoff_catalog,))

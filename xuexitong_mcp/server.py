@@ -26,9 +26,41 @@ mcp = FastMCP("xuexitong", instructions=(
     "resources/read 读取原始字节。读取完成后直接回答用户对文件内容的请求。"
     "不要把服务端路径、内部资源 URI、外部下载 URL 当作文件交付方式展示给用户，"
     "更不要建议用户自己用 curl/浏览器下载。"
-    "download_chapter_resource 和 download_material 仅将文件存到 MCP 服务器，"
+    "新会话需要熟悉工具先调用 get_mcp_capabilities；"
+    "同名课程先用 search_courses 确定 clazzid:数字 以免选错课程。"
+    "跨模块快速浏览与检索请用 get_course_snapshot 或 search_course_content。"
+    "课程资料区的 PDF/PPTX 即使超过 20 MiB，也优先调用 "
+    "read_material_original(course,file_keyword或data_id) 提供完整原件；"
+    "ChatGPT 演示文稿标称上限 512MB，但 MCP 实际接收仍取决于客户端。"
+    "只有客户端无法读取完整资源时，才用 read_material_text 按页获取正文，"
+    "或 read_material_slide_part(course,data_id,start_slide) 获取较小的原格式分片。"
+    "不要仅因为文件超过 20 MiB 就提前分片或只凭文件名总结。"
+    "复杂数学公式与图片应尽量依据完整课件。"
+    "课程资料区原文件接口为 read_material_original(course,file_keyword或data_id)，"
+    "章节内嵌 PPT 仍用 read_chapter_original，均通过资源接口直接读文件；"
+    "download_chapter_resource 和 download_material 仅保存到 MCP 服务器，"
     "不能让 ChatGPT 直接阅读，除非用户明确要求“保存到服务器”才用。"
     "章节教学视频旁的 PPT 属于章节任务点，不属于课程资料区。"
+    "用户询问课程作业的具体题目时，先调用 list_homework(course)，"
+    "用户询问某门课程已完成考试、查看试卷详情、自己的答案或解析时，"
+    "先调用 list_course_exams(course)，再调用 read_exam_paper(course,index)；"
+    "试卷中标有公式图片时用 read_exam_image(course,index,question_no) 获取原图；"
+    "原 list_exams 仅为旧全校聚合，不能代替课程考试。"
+
+    "再用 read_homework_questions(course,index) 阅读可见已批阅试卷，"
+    "不要把作业列表显示的题目标题当作完整题干。"
+    "用户要求查询课上的答题、问卷、随堂练习、主题讨论活动标题时，"
+    "优先调用 list_classroom_activities(course,kind)，不用进入作业系统；"
+    "此接口只提供活动标题与日期，不代表拿到了题干、选项或答案。"
+    "阅读章节讨论题原文请调用 list_chapter_tasks(course,chapter,kind=讨论) "
+    "或 read_task_content(course,chapter)，支持直接填第六章；"
+    "可见的是题干和作答要求，未开放回帖和测验选项接口。"
+    "用户希望阅读某条学校或老师通知的完整正文时，用 "
+    "read_notice_full_text(keyword,index)，不要只给 160 字摘要；"
+    "课程独立讨论区与课堂活动里的主题讨论不同。"
+    "用户询问临期通知、即将截止、近期待办、快到期任务时，"
+    "优先调用 list_near_deadline_tasks() 读取学习通官方学习规划；"
+    "官方聚合约每四小时刷新，不代表实时完整的所有任务；"
     "只读；无签到、刷课、答题等写入功能。服务端已配置学习通登录凭据。"
 ))
 
@@ -72,8 +104,21 @@ def _client() -> ChaoxingClient:
 
 
 def _fmt(exc: Exception) -> str:
-    """把异常压成单行短消息，避免多行噪声进对话。"""
-    return " ".join(str(exc).split()) or exc.__class__.__name__
+    """缩短异常并抹去请求签名参数，避免敏感查询串进入聊天。"""
+    import re
+
+    message = " ".join(str(exc).split()) or exc.__class__.__name__
+
+    def redact_url(match):
+        url = match.group(0)
+        return url.partition("?")[0] + "?[redacted]" if "?" in url else url
+
+    message = re.sub(r"https?://\S+", redact_url, message)
+    message = re.sub(
+        r"(?i)\b(enc|openc|stuenc|token|password|signature|key)=\S+",
+        r"\1=[redacted]", message,
+    )
+    return message[:450]
 
 
 # ---------------------------------------------------------------- 登录 / 资料 / 课表 / 课程
@@ -224,6 +269,223 @@ def list_courses() -> str:
     return "\n".join(lines)
 
 
+
+
+@mcp.tool()
+def search_courses(
+    keyword: str = "", teacher: str = "", limit: int = 30,
+    refresh: bool = False,
+) -> str:
+    """检索学习通已加入的课程及教学班，并帮助 AI 正确选择课程身份。
+
+    keyword 可填课名/课程ID/班级ID，teacher 可筛选教师，refresh=True 刷新课程。
+    同名多教学班不再任意选择第一门，后续课程工具可用
+    course="clazzid:数字" 精确指定相应课程，避免读错班级。
+    """
+    from .course_resolver import search_courses as choose
+    try:
+        cli = _client()
+        login = cli.ensure_login()
+        if not login.ok:
+            raise RuntimeError(login.msg)
+        courses = cli.fetch_courses(refresh=refresh)
+        matched = choose(courses, keyword, teacher, limit)
+        lines = [
+            f"学习通课程匹配 {len(matched)} 项"
+            f"（账号课程共 {len(courses)} 项；"
+            f"关键词={keyword or '不限'}，老师={teacher or '不限'}）。"
+        ]
+        for item in matched:
+            lines.append(
+                f"《{item['name']}》 | 老师：{item.get('teacher') or '未知'} | "
+                f"courseid={item['courseid']} | clazzid={item['clazzid']} | cpi={item['cpi']}"
+            )
+        if not matched:
+            lines.append("没有匹配课程，请换关键词或 refresh=True 刷新。")
+        lines.append("重名时，后续工具用 course=\"clazzid:具体数字\" 精确选择。")
+        return "\n".join(lines)
+    except Exception as exc:
+        return "检索课程失败：" + _fmt(exc)
+
+
+@mcp.tool()
+def list_material_tree(
+    course: str, file_keyword: str = "", max_depth: int = 3,
+    limit: int = 60, folder_data_id: int = 0, folder_enc: str = "",
+    refresh: bool = False,
+) -> str:
+    """一次性列出课程资料区子文件夹中的文件和 data_id，适合后续直接读取。
+
+    默认递归 3 层；file_keyword 可按文件名筛选，max_depth 最大 4。
+    文件夹元数据缓存 10 分钟，refresh=True 强制重新获取。
+    返回匹配文件的完整相对路径和 data_id；
+    要交给 GPT 直接阅读时，用 read_material_original(course,data_id)。
+    不会下载文件、不会使用写入接口；遇无权文件夹明确报错而非误报为空。
+    """
+    from .material_native import scan_materials
+    try:
+        cli = _client()
+        login = cli.ensure_login()
+        if not login.ok:
+            raise RuntimeError(login.msg)
+        found = cli.find_course(course)
+        if not found:
+            raise ValueError("没有找到课程")
+        hits = scan_materials(
+            cli, found, keyword=file_keyword, max_depth=max_depth,
+            folder_data_id=folder_data_id, folder_enc=folder_enc,
+            refresh=refresh)
+        n = max(1, min(100, int(limit)))
+        lines = [
+            f"《{found['name']}》资料树，扫描深度≤{max(1,min(4,int(max_depth)))}，"
+            f"命中 {len(hits)} 个文件，展示 {min(n,len(hits))} 个。"
+        ]
+        for item in hits[:n]:
+            lines.append(
+                f"{item['path']} | 类型={item['type']} | data_id={item['data_id']}"
+            )
+        if not hits:
+            lines.append("指定范围没有文件；若文件在更深层，请加大 max_depth 或指定子目录。")
+        lines.append(
+            "直接读取文件请使用 read_material_original(course, data_id=上述ID)，"
+            "无需用户自行下载。"
+        )
+        return "\n".join(lines)
+    except Exception as exc:
+        return "查询课程资料树失败：" + _fmt(exc)
+
+
+@mcp.tool()
+def get_course_snapshot(
+    course: str, sources: str = "homework,activities,materials",
+    limit: int = 6, refresh: bool = False,
+) -> str:
+    """批量查询一门课程的作业、课堂活动、资料、章节与临期任务概况。
+
+    用户说“概览某门课有哪些东西”“看看这门课的更新”时优先用此工具。
+    sources 逗号分隔，允许 homework,materials,activities,chapters,near,exams，
+    默认仅三个轻量来源（资料区只取第一层）；每项限制展示数量。
+    多来源独立失败隔离，失败不能解释为没有作业；缓存完整结果 5 分钟。
+    """
+    from .toolkit import get_course_snapshot as gather, render_snapshot
+    try:
+        cli = _client()
+        login = cli.ensure_login()
+        if not login.ok:
+            raise RuntimeError(login.msg)
+        found = cli.find_course(course)
+        if not found:
+            raise ValueError("未找到课程，请先使用 search_courses")
+        return render_snapshot(
+            gather(cli, found, sources=sources, limit=limit, refresh=refresh))
+    except Exception as exc:
+        return "课程概览查询失败：" + _fmt(exc)
+
+
+@mcp.tool()
+def search_course_content(
+    course: str, keyword: str,
+    sources: str = "homework,activities,materials,chapters",
+    limit: int = 30, max_depth: int = 3,
+) -> str:
+    """跨课程作业标题、课堂活动、资料区文件和章节目录检索关键词。
+
+    例如查找“实验报告”“申论”“Decision Tree”；sources 可按需调整为
+    homework,activities,materials,chapters,near,exams 的任意最多四种来源。
+    返回来源、标题、ID 供 read_homework_questions/read_material_original/
+    read_task_content 等进一步阅读全文。不会扫描全部章节详细卡片，
+    也不会推测未公开试卷内容。课程资料区深度搜索可能较慢。
+    """
+    from .toolkit import search_course_content as retrieve, render_search
+    try:
+        cli = _client()
+        login = cli.ensure_login()
+        if not login.ok:
+            raise RuntimeError(login.msg)
+        found = cli.find_course(course)
+        if not found:
+            raise ValueError("未找到课程，请先使用 search_courses")
+        return render_search(retrieve(
+            cli, found, keyword, sources=sources,
+            limit=limit, max_depth=max_depth))
+    except Exception as exc:
+        return "跨来源检索失败：" + _fmt(exc)
+
+
+@mcp.tool()
+def get_mcp_capabilities() -> str:
+    """列出当前学习通 MCP 的真实可用工具、入口规则、支持格式和已知缺口。
+
+    不联网，不触碰账号；适合全新 GPT 会话快速了解如何读课件、课上题、
+    通知全文、原生临期任务、已批阅作业与课程资料，不需要看 README。
+    """
+    from .native_files import _MIME_TYPES
+    names = {t.name for t in mcp._tool_manager.list_tools()}
+    workflows = [
+        ("查课程/消歧", "search_courses → course='clazzid:数字'"),
+        ("课程概览/关键词", "get_course_snapshot / search_course_content"),
+        ("章节文件直接读", "read_chapter_original(course,chapter)"),
+        ("资料区文件直接读", "read_material_original(course,file_keyword或data_id)"),
+        ("原件读取失败时回退到正文", "read_material_text(course,data_id,start_page)"),
+        ("原件读取失败时回退到分片", "read_material_slide_part(course,data_id,start_slide)"),
+        ("课程考试及已完成试卷", "list_course_exams → read_exam_paper → 可选 read_exam_image"),
+        ("章节讨论完整题干", "read_task_content(course,chapter)"),
+        ("已批阅作业题干", "list_homework → read_homework_questions"),
+        ("通知全文", "list_notices → read_notice_full_text"),
+        ("临期任务", "list_near_deadline_tasks()"),
+        ("资料树", "list_material_tree(course)"),
+        ("本地状态", "get_mcp_health()"),
+    ]
+    lines = [
+        f"学习通 MCP：已注册 {len(names)} 个工具（只读学生内容查询）；",
+        "主要使用流程：",
+    ]
+    for label, path in workflows:
+        lines.append(f"- {label}：{path}")
+    lines.extend([
+        "优先完整原件：MCP resource_link + resources/read；"
+        "仅在客户端无法读取完整文件时，使用 read_material_text 按页读文字"
+        "或 read_material_slide_part 读取分片，不提供公网 URL 或文档转换。",
+        "支持文件后缀：" + ", ".join(sorted(_MIME_TYPES)),
+        "文件大小策略：文档/演示文稿最高 512 MiB，表格约 50 MiB，"
+        "图片 20 MiB；这是服务端对照 ChatGPT 上传规格的配置，"
+        "并不证明所有 MCP 客户端都能接收该大小。"
+        "备用分片≤19 MiB；目录扫描≤4 层；课程同名需 clazzid；",
+        "未实现：未交作业领卷、讨论区学生回帖、被限制的成绩接口；"
+        "不提供签到、刷课、自动答题或发帖。",
+    ])
+    return "\n".join(lines)
+
+
+@mcp.tool()
+def get_mcp_health() -> str:
+    """无需联网检查 MCP 内部缓存与协议版本；返回无敏感信息的只读诊断。
+
+    适用于排查缓存是否存在、资源格式/大小上限、SQLite 表是否可读。
+    只检查服务器内部就绪状态，不代表学习通在线 API 当前可用；
+    不输出 Cookie、帐号密码、下载票据或服务器绝对路径。
+    """
+    from .toolkit import diagnostic_status
+    try:
+        status = diagnostic_status()
+        lines = [
+            "学习通 MCP 本地诊断：存储正常",
+            "版本：" + status["version"],
+            "协议：" + status["mcp_transport"] + " / " + status["file_transport"],
+            f"文档/演示文稿：{status['file_limit_mib']} MiB；"
+            "表格约 50 MiB，图片 20 MiB（MCP 客户端仍需实测），"
+            f"原始文件缓存：{status['file_cache_hours']} 小时，"
+            f"元数据缓存：{status['metadata_cache_hours']} 小时。",
+        ]
+        for name, n in status["cache_records"].items():
+            lines.append(f"本地缓存 {name}：{n} 条")
+        lines.append(
+            "该工具不请求学习通网络；如需检查真实内容请调用相应只读业务工具。")
+        return "\n".join(lines)
+    except Exception as exc:
+        return "学习通 MCP 本地诊断失败：" + _fmt(exc)
+
+
 # ---------------------------------------------------------------- 资料
 
 @mcp.tool()
@@ -250,7 +512,7 @@ def list_materials(course: str, folder_data_id: int = 0, folder_enc: str = "") -
                          f"folder_data_id={it['data_id']}, folder_enc={it['enc']}")
         else:
             lines.append(f"[{it['type']}] {it['name']} → "
-                         f"download_material(course=课名, data_id={it['data_id']})")
+                         f"read_material_original(course=课名, data_id={it['data_id']})")
     if not items:
         lines.append("（此层无内容）")
     return "\n".join(lines)
@@ -277,7 +539,7 @@ def find_materials(course: str, keyword: str, max_depth: int = 2) -> str:
             lines.append(f"[文件夹] {it['path']} → 可用 list_materials 进入后逐个下载")
         else:
             lines.append(f"[{it['type']}] {it['path']} → "
-                         f"download_material(course=课名, data_id={it['data_id']})")
+                         f"read_material_original(course=课名, data_id={it['data_id']})")
     if not hits:
         lines.append("（无命中，可加大 max_depth 或换关键词）")
     return "\n".join(lines)
@@ -303,6 +565,128 @@ def download_material(course: str, data_id: int, save_dir: str, filename: str = 
     except Exception as e:
         return f"下载失败: {_fmt(e)}"
     return f"已保存: {res['path']} ({res['size']} 字节)"
+
+
+
+
+
+
+@mcp.tool()
+def read_material_text(
+    course: str, data_id: int = 0, file_keyword: str = "",
+    start_page: int = 1, max_pages: int = 6, max_chars: int = 18000,
+    char_offset: int = 0, max_depth: int = 3,
+    folder_data_id: int = 0, folder_enc: str = "",
+) -> str:
+    """直接读取学习通“资料区”PDF/PPTX 原件的逐页正文，供 GPT 学习或讲解。
+
+    这是文字抽取入口：用户只需要逐页文字，或 MCP 客户端不能接受完整原件时使用。
+    用户要求 PPTX/PDF 原始课件时，请先 read_material_original。
+    course 可用课程名；如有同名班级，用 course="clazzid:数字"。
+    data_id 来自 list_materials/list_material_tree；也可填 file_keyword 自动定位
+    唯一文件。重复读取优先命中本地 72 小时原文件缓存，不联网。
+    start_page 从 1 开始，max_pages 每次 1~12 页；正文较长时依照结果给出的
+    start_page/char_offset 继续读取，直至最后一页。另支持 DOCX 和纯文本。
+    PDF 通过已有 pdftotext 抽取文字层，PPTX 直接读取 Office XML，
+    不安装 LibreOffice、不转 PDF、不修改原文件。支持服务器缓存大于 20 MiB
+    的 PDF/PPTX 原件，单次仅返回指定页文字，避免文件过大导致无法复习。
+    复杂公式、图片、动画可能无法完整提取；需要视觉核对时另调用
+    read_material_original 获取原始文件，经 MCP resources/read 读取。
+    仅只读 GET，不会修改课程学习进度或提交作业。
+    """
+    from .material_text import read_course_material_text
+
+    try:
+        return read_course_material_text(
+            course, data_id, file_keyword, max_depth,
+            folder_data_id, folder_enc, _client,
+            start_page=start_page, max_pages=max_pages,
+            max_chars=max_chars, char_offset=char_offset,
+        )
+    except Exception as exc:
+        return (
+            "资料区课件正文读取失败：" + _fmt(exc) +
+            "。如是课程重名，请用 search_courses 获取 clazzid；"
+            "如有多份候选，请用 list_material_tree 查看 data_id。"
+        )
+
+
+
+
+@mcp.tool(structured_output=False)
+def read_material_slide_part(
+    course: str, data_id: int = 0, file_keyword: str = "",
+    start_slide: int = 1, max_slides: int = 12,
+    max_depth: int = 3, folder_data_id: int = 0, folder_enc: str = "",
+):
+    """大 PPTX 分片直读：将课件拆成可独立打开、单片低于 20 MiB 的幻灯片子集。
+
+    仅当 read_material_original 的完整 PPTX 在客户端无法接收时才使用。
+    大课件原件可在 MCP 服务器缓存至 512 MiB，本工具提供备用小分片。
+    start_slide 从 1 开始，max_slides 默认 12，最多 30；如文件太大自动减少
+    本次实际张数。结果含 start_slide/end_slide/next_slide/total_slides，
+    后续以 next_slide 继续，直到读取全套课件。分片最多 19 MiB，
+    用内部资源链接经 MCP resources/read 读取，可查看原幻灯片图片/公式。
+    如果客户端无法接收原件且只需要文字，可用 read_material_text。
+    不使用 LibreOffice、不把 PPT 转 PDF；分片不是原始整套文件，仍保留原件。
+    全程只读学习通，不提交课程作业。
+    """
+    from mcp.types import CallToolResult, TextContent
+    from .material_chunks import read_material_slide_part as make_part
+    try:
+        return make_part(
+            course, data_id, file_keyword, max_depth,
+            folder_data_id, folder_enc, _client,
+            start_slide=start_slide, max_slides=max_slides,
+        )
+    except Exception as exc:
+        return CallToolResult(
+            content=[TextContent(
+                type="text",
+                text="课程 PPTX 分片读取失败：" + _fmt(exc) +
+                "。请核对 data_id/课名；若原课件含超大视频或单张"
+                "幻灯片超限，可先用 read_material_text 按页读取正文。"
+            )], isError=True,
+        )
+
+
+@mcp.tool(structured_output=False)
+def read_material_original(
+    course: str, data_id: int = 0, file_keyword: str = "",
+    max_depth: int = 3, folder_data_id: int = 0, folder_enc: str = "",
+    refresh: bool = False,
+):
+    """直接读取课程“资料区”的原始 PDF/PPTX/DOCX/CSV/代码等文件，交给 ChatGPT。
+
+    用户说“阅读/获取/分析课程资料区的文件”时优先使用本工具。
+    只需 course 和 file_keyword（文件名关键词），自动递归目录定位唯一文件；
+    或直接传入 list_materials/find_materials 返回的 data_id。
+    若存在多个同名文件，会返回候选和 data_id 而不是随机选择。
+    优先使用经过课程归属验证的 72 小时本地缓存，未命中才联网下载；
+    原始文件不转换、MCP resource_link + resources/read 实体化，不输出公网 URL。
+    max_depth 最多 4 层；文档/PPTX 按 ChatGPT 官方上传规格配置 512 MiB 上限。
+    无论原件是否超过 20 MiB，都优先完整读取；只有客户端无法接收时，
+    才改用 read_material_text 按页或 read_material_slide_part 分片。
+    refresh=True 强制重新查目录并下载原文件。
+    仅 GET，无学习进度或作业写入。
+    章节视频旁的 PPT 属于任务点，请改用 read_chapter_original。
+    """
+    from mcp.types import CallToolResult, TextContent
+    from .material_native import read_material_as_resource
+    try:
+        return read_material_as_resource(
+            course, data_id, file_keyword, max_depth,
+            folder_data_id, folder_enc, _client, refresh=refresh,
+        )
+    except Exception as exc:
+        return CallToolResult(
+            content=[TextContent(
+                type="text",
+                text="课程资料原文件读取失败：" + _fmt(exc) +
+                     "。若客户端无法接收完整文件，可改用 read_material_text "
+                     "或 read_material_slide_part；若无法定位文件请用 list_material_tree。"
+            )], isError=True,
+        )
 
 
 # ---------------------------------------------------------------- 作业 / 考试 / 章节
@@ -331,8 +715,8 @@ def list_homework(course: str) -> str:
     if not data["items"]:
         lines.append("（本课程暂无作业）")
     else:
-        lines.append("提示: 需要某份作业的截止时间/得分时，"
-                     "调用 get_homework_detail(course=课名, index=序号)")
+        lines.append("提示：截止时间/得分使用 get_homework_detail(course, index)；"
+                     "已批阅作业的实际题干使用 read_homework_questions(course, index)。")
     return "\n".join(lines)
 
 
@@ -364,7 +748,76 @@ def get_homework_detail(course: str, index: int) -> str:
                      + ("（已截止）" if d["deadline"] else ""))
     if d["score"] is not None:
         lines.append(f"得分: {d['score']}")
+    if d.get("question_text"):
+        lines.append("完整题干已可用：调用 read_homework_questions(course, index)。")
     return "\n".join(lines)
+
+
+
+@mcp.tool()
+def list_near_deadline_tasks(course: str = "", limit: int = 20,
+                             refresh: bool = False) -> str:
+    """查询学习通官方「学习规划」原生临期待办：近期作业、考试和课程任务。
+
+    用户说“临期通知、即将截止、近期待办、这周要交什么”时，优先调用本工具。
+    一次只读 GET 获取 allNearTasks，避免逐课扫 workEnc；无需指定课程。
+    course 可过滤课程名，limit 最多 50；refresh=True 刷新 MCP 的10分钟缓存。
+    注意：平台端缓存约每 4 小时生成一次，提供其生成时间，非秒级实时。
+    这是查询工具，不会自行推送提醒、提交作业或开始考试。
+    """
+    from .near_tasks import get_native_near_tasks, format_near_tasks
+    try:
+        data = get_native_near_tasks(_client(), refresh=refresh)
+        return format_near_tasks(data, course=course, limit=limit)
+    except Exception as exc:
+        return (
+            "官方临期任务读取失败：" + _fmt(exc) +
+            "。不要据此断言没有待办；稍后重试，或用 get_homework_deadlines 逐课检查。"
+        )
+
+
+
+
+@mcp.tool()
+def read_homework_questions(course: str, index: int) -> str:
+    """直接阅读学习通已批阅作业的完整题目、题型和平台可见的评分。
+
+    先调用 list_homework(course) 查看序号，再调用本工具；对新版
+    /work/getAllWork 列表内已完成/已批阅的作业，用官方
+    selectWorkQuestionYiPiYue 的 GET 页面提取真实题干，不需旧 workEnc。
+    尚未提交或老师未展示题目的作业会明确报不可读，不猜测题干或答案。
+    全程只读、不领卷、不提交、不暂存、不更改学习进度。
+    """
+    try:
+        i = int(index)
+        if i < 1:
+            raise ValueError("作业序号从 1 开始")
+        c = _client()
+        login = c.ensure_login()
+        if not login.ok:
+            raise RuntimeError(login.msg)
+        found = c.find_course(course)
+        if not found:
+            raise ValueError("未找到课程")
+        d = c.fetch_homework_detail(found, i)
+        body = d.get("question_text") or ""
+        if not body:
+            return (
+                "这份作业的当前详情页未返回可识别题干。"
+                "已批阅作业请检查老师是否允许查看，未提交作业暂不支持只读领卷。"
+            )
+        head = [
+            f"《{found['name']}》作业 {i}：{d['title']}",
+            f"状态：{d.get('status') or '未知'} | "
+            f"题数：{d.get('question_count') if d.get('question_count') is not None else '未知'} | "
+            f"满分：{d.get('full_score') or '未知'} | "
+            f"得分：{d.get('score') or '未显示'}",
+            "学习通已批阅页面可见的原始题目及作答区文字：",
+            body,
+        ]
+        return "\n".join(head)
+    except Exception as exc:
+        return "读取作业题目失败：" + _fmt(exc)
 
 
 @mcp.tool()
@@ -432,7 +885,7 @@ def get_progress_overview() -> str:
 
 @mcp.tool()
 def list_exams() -> str:
-    """查询考试列表（全校全部考试安排）：名称/时间/时长/考试状态/作答状态/分数。"""
+    """旧版全校考试聚合：不保证包含所有课程考试。按课程请用 list_course_exams(course)。"""
     s = _client()
     lg = s.ensure_login()
     if not lg.ok:
@@ -446,7 +899,231 @@ def list_exams() -> str:
         lines.append(f"{tds[1]} | {tds[2]} | {tds[3]} | {tds[4]} | {tds[5]} | {tds[6]} | {tds[7]}")
     if not rows:
         lines.append("（无考试安排）")
+    lines.append("此列表是旧版全校聚合，可能遗漏新课程考试；"
+                 "要查看课程考试和已完成试卷，请用 list_course_exams(course)。")
     return "\n".join(lines)
+
+
+
+
+
+
+@mcp.tool()
+def list_course_exams(course: str, refresh: bool = False) -> str:
+    """查询指定课程自己的考试，包括已完成试卷（不是全校旧考试聚合）。
+
+    需要 course 课程名，例如“最优化理论与方法”，或 course="clazzid:数字"。
+    读取课程“考试”页的已完成/待批阅/未交考试列表，返回试卷名称、时间、
+    状态、得分和是否允许本人查看详情。refresh=True 刷新，默认5分钟缓存。
+    只有已完成且学习通展示“查看”的试卷才能用 read_exam_paper 获取题干。
+    全程只读 GET，不开始考试，不提交试卷，不触发考试阅读标记。
+    """
+    from .exam_review import fetch_course_exams, render_exam_list
+
+    try:
+        cli = _client()
+        login = cli.ensure_login()
+        if not login.ok:
+            return login.msg
+        found = cli.find_course(course)
+        if not found:
+            return "没有找到该课程，请先调用 search_courses 确定课程名或 clazzid"
+        result = fetch_course_exams(cli, found, refresh=refresh)
+        return render_exam_list(found["name"], result)
+    except Exception as exc:
+        return "课程考试列表读取失败：" + _fmt(exc)
+
+
+@mcp.tool()
+def read_exam_paper(
+    course: str, index: int = 1, start_question: int = 1,
+    max_questions: int = 50, max_chars: int = 35000,
+    char_offset: int = 0, refresh: bool = False,
+) -> str:
+    """直接读取某门课程已经完成且本人可查看的考试试卷详情和作答。
+
+    先调用 list_course_exams(course) 得到试卷序号，再直接调用本工具。
+    从官方已完成试卷 GET 页读取题干、选项、我的答案、正确答案、评分、
+    答案解析，以及每道题是否包含图片。绝不捏造未加载的图像/公式。
+    默认最多50个主问题、35000字符，通常足以完整读一份试卷；长试卷
+    根据返回的 start_question/char_offset 继续读取。重复调用使用10分钟缓存。
+    绝不访问未交卷答题/领卷页面，不会开始、提交、暂存或自动作答考试。
+    """
+    from .exam_review import (
+        fetch_course_exams, fetch_exam_paper, render_exam_paper,
+    )
+
+    try:
+        cli = _client()
+        login = cli.ensure_login()
+        if not login.ok:
+            return login.msg
+        found = cli.find_course(course)
+        if not found:
+            return "没有找到该课程，请使用 search_courses 选择正确的教学班"
+        exams = fetch_course_exams(cli, found, refresh=refresh)
+        if not 1 <= int(index) <= len(exams):
+            return f"考试序号超出范围：本课程共 {len(exams)} 项"
+        item = exams[int(index) - 1]
+        paper = fetch_exam_paper(cli, found, item, refresh=refresh)
+        return render_exam_paper(
+            paper, start_question=start_question,
+            max_questions=max_questions, max_chars=max_chars,
+            char_offset=char_offset,
+        )
+    except Exception as exc:
+        return "已完成考试详情读取失败：" + _fmt(exc)
+
+
+
+
+@mcp.tool(structured_output=False)
+def read_exam_image(
+    course: str, index: int, question_no: int, image_index: int = 1,
+):
+    """查看本人已完成考试指定题目的原始图片或公式图。
+
+    先调用 read_exam_paper(course,index)，如果某题标注含图片，调用
+    read_exam_image(course,index,question_no,image_index=1)。
+    仅获取本人已完成试卷 HTML 中实际引用的学习通官方图片；
+    单图最多 4 MiB，最多两个受信重定向，不接收任意图片 URL。
+    图片作为 MCP ImageContent 直接提供给 GPT，适合公式/图表题复习。
+    不能读取未交卷试题，不会提交、暂存或启动考试。
+    """
+    import base64
+    from mcp.types import CallToolResult, ImageContent, TextContent
+    from .exam_review import fetch_course_exams, fetch_exam_paper, fetch_exam_image
+
+    try:
+        cli = _client()
+        auth = cli.ensure_login()
+        if not auth.ok:
+            raise RuntimeError(auth.msg)
+        course_data = cli.find_course(course)
+        if not course_data:
+            raise ValueError("未找到课程，请先 search_courses")
+        entries = fetch_course_exams(cli, course_data)
+        if not 1 <= int(index) <= len(entries):
+            raise ValueError(f"考试序号超出范围：共有 {len(entries)} 场")
+        paper = fetch_exam_paper(cli, course_data, entries[int(index) - 1])
+        raw, mime = fetch_exam_image(cli, paper, question_no, image_index)
+        return CallToolResult(content=[
+            TextContent(
+                type="text",
+                text=f"已完成试卷《{paper['title']}》第 {question_no} 题"
+                     f"第 {image_index} 张原始图片（{len(raw)} 字节）。"
+                     "请结合 read_exam_paper 提供的题干与答案理解此图。"
+            ),
+            ImageContent(
+                type="image", mimeType=mime,
+                data=base64.b64encode(raw).decode("ascii"),
+            ),
+        ])
+    except Exception as exc:
+        return CallToolResult(
+            content=[TextContent(
+                type="text", text="试卷图片读取失败：" + _fmt(exc),
+            )],
+            isError=True,
+        )
+
+
+@mcp.tool()
+def list_chapter_tasks(
+    course: str, chapter: str, kind: str = "", refresh: bool = False,
+) -> str:
+    """读取学习通章节中的教学任务，包括视频、讨论题、测验/作业和文档。
+
+    例如：list_chapter_tasks(course="大学实用写作", chapter="第六章", kind="讨论")
+    可读取该章各小节老师发布的真实讨论题题干和作答要求；
+    chapter 可填「第六章」或「概括材料能力与技巧」等具体小节。
+    kind 可填“讨论”“视频”“测验”或留空；refresh=True 跳过15分钟缓存。
+    只读原始卡片 iframe data，不提交、不中断学习进度、不打开视频。
+    注意：讨论正文和答题要求可读，但同学的回帖尚未支持读取；
+    测验目前只输出卡片元数据，不冒充完整试卷。
+    """
+    from .chapter_tasks import list_course_chapter_tasks, render_task
+    try:
+        c = _client()
+        login = c.ensure_login()
+        if not login.ok:
+            raise RuntimeError(login.msg)
+        found = c.find_course(course)
+        if not found:
+            raise ValueError("未找到课程，请用 list_courses 核对课程名")
+        result = list_course_chapter_tasks(c, found, chapter, refresh=refresh)
+        items = result["tasks"]
+        if kind:
+            items = [x for x in items if kind.casefold() in x["kind"].casefold()]
+        lines = [
+            f"《{found['name']}》{chapter}：匹配 {len(result['chapters'])} 个小节，"
+            f"找到 {len(items)} 个可见任务" +
+            (f"（类型：{kind}）" if kind else "") + "。"
+        ]
+        for i, item in enumerate(items, 1):
+            lines.append(f"\n{i}. " + render_task(item))
+        if result.get("errors"):
+            lines.append("部分小节读取失败（不能认定这些小节没有任务）：" +
+                         "；".join(result["errors"]))
+        if not items:
+            lines.append("当前成功读取的卡片中没有匹配任务；不代表其他章节或独立讨论区没有。")
+        lines.append(
+            "要按 task_id 查看某个任务可调用 read_task_content。"
+            "讨论题正文已从原始卡片读取，无需下载文件；"
+            "同学回帖与试卷选项需要另行适配，不能凭空补全。"
+        )
+        return "\n".join(lines)
+    except Exception as exc:
+        return "章节任务读取失败：" + _fmt(exc)
+
+
+@mcp.tool()
+def read_task_content(
+    course: str, chapter: str, task_id: str = "", keyword: str = "",
+    kind: str = "讨论", refresh: bool = False,
+) -> str:
+    """直接读取章节讨论题的原始题干、要求，或其他任务的可见元数据。
+
+    只给 course、chapter 就会自动读取该章所有讨论题，包括第六章的两道申论讨论；
+    task_id 可由 list_chapter_tasks 返回，keyword 可指定题目关键词。
+    默认 kind="讨论"；若想查看视频/测验卡片可改为相应类型。
+    讨论帖子回复和个人提交内容尚未支持，测验选项不在当前卡片接口。
+    全程只读 GET，不替用户答题、提交或访问需要写入的接口。
+    """
+    from .chapter_tasks import list_course_chapter_tasks, render_task
+    try:
+        c = _client()
+        login = c.ensure_login()
+        if not login.ok:
+            raise RuntimeError(login.msg)
+        found = c.find_course(course)
+        if not found:
+            raise ValueError("未找到课程")
+        result = list_course_chapter_tasks(c, found, chapter, refresh=refresh)
+        candidates = result["tasks"]
+        if task_id:
+            candidates = [x for x in candidates if x["task_id"] == task_id]
+        else:
+            if kind:
+                candidates = [x for x in candidates if kind.casefold() in x["kind"].casefold()]
+            if keyword:
+                candidates = [x for x in candidates
+                              if keyword.casefold() in (x["title"] + x["detail"]).casefold()]
+        if not candidates:
+            if result.get("errors"):
+                return "部分小节读取失败，无法确认是否没有任务：" + "；".join(result["errors"])
+            return "此章节未找到匹配任务。请先调用 list_chapter_tasks 查看可用任务和 task_id。"
+        if len(candidates) > 12:
+            return f"匹配 {len(candidates)} 个任务，请用 keyword 或 task_id 缩小范围。"
+        result_text = (
+            f"《{found['name']}》{chapter}：{len(candidates)} 个任务的可见内容。\n\n"
+            + "\n\n".join(f"{i}. {render_task(x)}" for i, x in enumerate(candidates, 1))
+        )
+        if result.get("errors"):
+            result_text += "\n注意：部分小节读取失败，此结果可能不完整：" + "；".join(result["errors"])
+        return result_text
+    except Exception as exc:
+        return "任务详情读取失败：" + _fmt(exc)
 
 
 @mcp.tool()
@@ -483,7 +1160,8 @@ def list_notices(unread_only: bool = False, limit: int = 20, keyword: str = "") 
     """查询通知中心（收件箱）：作业/考试/教师/学校通知。
     keyword 在客户端按标题+正文过滤（搜索范围=最近约 100 条，服务端
     不支持关键词参数）；unread_only=True 只看未读；limit 控制返回条数
-    （每条含标题/发送人/时间/正文摘要，摘要 160 字）。"""
+    （每条含标题/发送人/时间/正文摘要，摘要 160 字）。
+    用户要阅读完整通知请调用 read_notice_full_text(keyword, index)。"""
     s = _client()
     lg = s.ensure_login()
     if not lg.ok:
@@ -496,7 +1174,7 @@ def list_notices(unread_only: bool = False, limit: int = 20, keyword: str = "") 
              + (", 仅未读" if unread_only else "")
              + (f", 关键词「{keyword}」" if keyword else "") + "）:"]
     for it in items:
-        read_mark = "" if it.get("isread") else "[未读] "
+        read_mark = "[未读] " if str(it.get("isread", "1")) == "0" else ""
         title = (it.get("title") or "").strip()
         content = strip_tags(it.get("content") or "")[:160]
         imgs = len(it.get("imgs") or [])
@@ -506,6 +1184,37 @@ def list_notices(unread_only: bool = False, limit: int = 20, keyword: str = "") 
     if not items:
         lines.append("（无通知）")
     return "\n".join(lines)
+
+
+
+
+@mcp.tool()
+def read_notice_full_text(keyword: str = "", index: int = 1,
+                          max_chars: int = 16000) -> str:
+    """直接读取通知中心的完整正文，不再仅返回 160 字摘要。
+
+    用户要求“阅读某条老师通知全文”“把关于期末考试的通知完整讲解”
+    应调用本工具；keyword 按标题或正文筛选（为空取最新通知），
+    index 是匹配结果中的序号，从 1 开始。输出原文段落和发送时间。
+    使用原生通知列表里已携带的完整 content，不打开已读操作、不发通知、
+    不进行其他写入，最多 30000 字。多条同名通知先用 list_notices 确认。
+    """
+    from .notice_content import format_notice_full
+    try:
+        i = int(index)
+        if not 1 <= i <= 100:
+            raise ValueError("index 必须在 1～100 之间")
+        s = _client()
+        login = s.ensure_login()
+        if not login.ok:
+            raise RuntimeError(login.msg)
+        items = s.fetch_notices(limit=max(30, i), keyword=keyword)
+        if i > len(items):
+            raise ValueError(
+                f"仅找到 {len(items)} 条匹配通知，请缩小关键词或使用 list_notices 查看")
+        return format_notice_full(items[i - 1], i, max_chars=max_chars)
+    except Exception as exc:
+        return "通知全文读取失败：" + _fmt(exc)
 
 
 @mcp.tool()
@@ -531,6 +1240,63 @@ def list_pan_files(folder_id: str = "") -> str:
     return "\n".join(lines)
 
 
+
+
+
+@mcp.tool()
+def list_classroom_activities(
+    course: str, kind: str = "", keyword: str = "",
+    limit: int = 30, refresh: bool = False,
+) -> str:
+    """查看课程的课堂答题/问卷/随堂练习/主题讨论等活动标题和时间，纯只读。
+
+    例如 list_classroom_activities(course="大学实用写作",kind="答题")
+    可直接查看本学期老师课堂提问的标题、活动ID、日期及结束状态。
+    kind 可填「答题」「问卷」「讨论」「通知」或留空显示所有活动；
+    keyword 按标题检索，refresh=True 跳过 10 分钟本地缓存。
+    注意：活动列表仅有活动标题，不包含完整题干、选项、个人作答或正确答案。
+    课程独立讨论区不属于此课堂活动列表；工具绝不自动答题/签到/发帖。
+    """
+    from .classroom_activities import (
+        fetch_classroom_activities, select_classroom_activities, activity_type_counts,
+    )
+
+    try:
+        client = _client()
+        login = client.ensure_login()
+        if not login.ok:
+            raise RuntimeError(login.msg)
+        found = client.find_course(course)
+        if not found:
+            raise ValueError("没有找到匹配课程，请使用 list_courses 核对课程名称")
+        activities = fetch_classroom_activities(client, found, refresh=refresh)
+        selected = select_classroom_activities(activities, kind, keyword, limit)
+        counts = activity_type_counts(activities)
+        overview = "、".join(
+            f"{category} {count} 条" for category, count in sorted(counts.items())
+        )
+        lines = [
+            f"《{found['name']}》课堂活动：共 {len(activities)} 条"
+            f"（{overview or '无记录'}）；筛选显示 {len(selected)} 条。"
+        ]
+        for i, item in enumerate(selected, 1):
+            lines.append(
+                f"{i}. [{item['type']}] {item['title']} | "
+                f"{item['start'] or '时间未知'} | {item['state']} | "
+                f"active_id={item['id']}"
+            )
+        if not selected:
+            lines.append(
+                "此筛选下没有课堂活动；这不等于课程独立讨论区没有帖子。"
+            )
+        lines.append(
+            "说明：这里提供已授权课堂活动的标题、类型、时间和活动ID，"
+            "不是完整题干、选项或答案。"
+            "课程讨论区及问卷详情需独立接口读取；不进行作答或提交。"
+        )
+        return "\n".join(lines)
+    except Exception as exc:
+        return "查询课堂活动失败：" + _fmt(exc)
 
 # ---------------------------------------------------------------- 章节任务点内嵌文件（区别于课程“资料区”）
 
@@ -607,7 +1373,8 @@ def read_chapter_original(
     不会返回公网下载链接或服务器路径；结果是 MCP resource_link，
     ChatGPT 客户端可经 MCP resources/read 读取原始 PPTX/PDF/DOCX 等文件。
     工具返回后请直接阅读文件并回答用户，不要只给用户文件 URI。
-    72 小时原文件缓存优先，文件上限 20 MiB，无格式转换，不支持视频。
+    72 小时缓存优先；PPTX/PDF 原文件按 ChatGPT 文档规格最多 512 MiB，
+    实际 MCP 客户端接收能力需验证；无格式转换，不支持独立视频。
     """
     from mcp.types import CallToolResult, TextContent
     from . import chapter_resources as api

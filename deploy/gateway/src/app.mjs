@@ -1,6 +1,7 @@
 import express from "express";
 import { rateLimit } from "express-rate-limit";
-import { Readable } from "node:stream";
+import { Readable, Transform } from "node:stream";
+import { StringDecoder } from "node:string_decoder";
 import { pipeline } from "node:stream/promises";
 import { createOAuthMetadata, getOAuthProtectedResourceMetadataUrl } from "@modelcontextprotocol/sdk/server/auth/router.js";
 import { authorizationHandler } from "@modelcontextprotocol/sdk/server/auth/handlers/authorize.js";
@@ -15,6 +16,41 @@ const cleanFilename = (value, suffix = "") => {
   const result = String(value || "").replace(/[/\\\x00-\x1f]/g, "_").replace(/^\.+/, "").slice(0, 120);
   return suffix && !result.toLowerCase().endsWith(suffix) ? (result || "schedule") + suffix : result;
 };
+
+/**
+ * tools/list may arrive over a long-lived SSE stream. Transform each event
+ * immediately instead of await response.text(), which waits for EOF forever.
+ * Delimiters and non-data lines are preserved; split UTF-8 chunks are safe.
+ */
+export function createToolsListSSETransform(annotate) {
+  const decoder = new StringDecoder("utf8");
+  let pending = "";
+  const changeEvent = event => event.replace(/^data:[ \t]*(.+)$/gm, (line, value) => {
+    try { return "data: " + JSON.stringify(annotate(JSON.parse(value))); }
+    catch { return line; }
+  });
+  return new Transform({
+    transform(chunk, encoding, done) {
+      pending += decoder.write(chunk);
+      let boundary;
+      while ((boundary = /\r?\n\r?\n/.exec(pending))) {
+        const separator = boundary[0];
+        this.push(changeEvent(pending.slice(0, boundary.index)) + separator);
+        pending = pending.slice(boundary.index + separator.length);
+      }
+      if (Buffer.byteLength(pending) > 4 * 1024 * 1024) {
+        done(new Error("mcp_sse_event_too_large"));
+      } else {
+        done();
+      }
+    },
+    flush(done) {
+      pending += decoder.end();
+      if (pending) this.push(changeEvent(pending));
+      done();
+    },
+  });
+}
 export function createGateway({ publicUrl, upstreamUrl, database, password }) {
   const resource = new URL("/xuexitong/mcp", publicUrl);
   const issuer = new URL("/xuexitong", publicUrl);
@@ -80,14 +116,37 @@ export function createGateway({ publicUrl, upstreamUrl, database, password }) {
     for (const name of ["content-type", "mcp-protocol-version", "mcp-session-id", "last-event-id"]) {
       if (req.get(name)) headers[name] = req.get(name);
     }
+    // One MCP request owns exactly one upstream fetch. A completed finite
+    // response ends via pipeline; a disconnected client aborts the upstream.
+    // SSE GET subscriptions remain open only for as long as the client does.
+    const controller = new AbortController();
+    let cancelledByClient = false;
+    let timedOut = false;
+    const abortOnDisconnect = () => {
+      cancelledByClient = true;
+      controller.abort();
+    };
+    const abortOnResponseClose = () => {
+      if (!res.writableFinished) abortOnDisconnect();
+    };
+    req.once("aborted", abortOnDisconnect);
+    res.once("close", abortOnResponseClose);
+    const timer = req.method === "GET" ? null : setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, 5 * 60 * 1000);
+    timer?.unref();
     try {
       const response = await fetch(new URL("/mcp", upstreamUrl), {
-        method: req.method, headers, body: ["GET", "HEAD"].includes(req.method) ? undefined : JSON.stringify(requestBody)
+        method: req.method, headers, signal: controller.signal,
+        body: ["GET", "HEAD"].includes(req.method) ? undefined : JSON.stringify(requestBody)
       });
       res.status(response.status);
       for (const name of ["content-type", "mcp-session-id", "mcp-protocol-version", "cache-control", "allow"]) {
         if (response.headers.has(name)) res.set(name, response.headers.get(name));
       }
+      const isSSE = response.headers.get("content-type")?.includes("text/event-stream");
+      if (isSSE) res.set("X-Accel-Buffering", "no");
       if (requestBody?.method === "tools/list" && response.ok) {
         const annotate = packet => {
           if (!packet?.result?.tools) return packet;
@@ -104,25 +163,29 @@ export function createGateway({ publicUrl, upstreamUrl, database, password }) {
           }
           return packet;
         };
-        const body = await response.text();
-        if (response.headers.get("content-type")?.includes("text/event-stream")) {
-          const transformed = body.replace(/^data:\s*(.+)$/gm, (_line, data) => {
-            try { return "data: " + JSON.stringify(annotate(JSON.parse(data))); }
-            catch { return "data: " + data; }
-          });
-          return res.send(transformed);
+        if (isSSE && response.body) {
+          await pipeline(Readable.fromWeb(response.body), createToolsListSSETransform(annotate), res);
+          return;
         }
-        return res.json(annotate(JSON.parse(body)));
+        return res.json(annotate(JSON.parse(await response.text())));
       }
       if (response.body) await pipeline(Readable.fromWeb(response.body), res);
       else res.end();
     } catch (err) {
-      // SSE 长连接被 ChatGPT 主动断开时 pipeline 的 Premature close 属于正常终止。
-      if (res.destroyed || req.destroyed || err?.code === "ERR_STREAM_PREMATURE_CLOSE"
-          || err?.name === "AbortError") return;
+      if (cancelledByClient || res.destroyed || req.aborted
+          || err?.code === "ERR_STREAM_PREMATURE_CLOSE") return;
+      if (timedOut) {
+        if (!res.headersSent) res.status(504).json({ error: "mcp_upstream_timeout" });
+        else res.end();
+        return;
+      }
       console.error("mcp_proxy_failed", err?.message || "unknown");
       if (!res.headersSent) res.status(502).json({ error: "mcp_upstream_unavailable" });
       else res.end();
+    } finally {
+      if (timer) clearTimeout(timer);
+      req.off("aborted", abortOnDisconnect);
+      res.off("close", abortOnResponseClose);
     }
   };
   app.all(resource.pathname, authenticate, express.json({ limit: "1mb" }), proxy);

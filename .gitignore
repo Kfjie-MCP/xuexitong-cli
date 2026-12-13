@@ -66,3 +66,4 @@ __pycache__/
 !.env.example
 .ci/
 .sort-staging-*/
+downloads/

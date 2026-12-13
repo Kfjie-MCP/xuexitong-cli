@@ -246,7 +246,10 @@ def _reuse_cached_file(path: Path, now: float | None = None) -> bool:
         return False
     try:
         state = path.stat()
-        if (state.st_size < 10 or state.st_size > _MAX_FILE_BYTES
+        text_source = path.suffix.lower() in (
+            ".txt", ".md", ".csv", ".json", ".py", ".ipynb", ".html", ".xml")
+        if (state.st_size < (1 if text_source else 10)
+                or state.st_size > _MAX_FILE_BYTES
                 or now - state.st_mtime >= _CACHE_TTL_SECONDS):
             return False
         with path.open("rb") as source:
