@@ -81,7 +81,7 @@ def parse_new_homework_list(page: str) -> dict:
     return {"progress": (count_done, len(items)), "items": items, "source": "vc1"}
 
 
-def fetch_new_homework_list(client, course: dict) -> dict:
+def fetch_work_page(client, course: dict) -> tuple[str, str]:
     """用官方新版课程中间页找到带签名作业列表；只发两个 GET 请求。"""
     response = client.get(
         _PORTAL,
@@ -109,7 +109,13 @@ def fetch_new_homework_list(client, course: dict) -> dict:
     result.raise_for_status()
     if "没有此页面访问权限" in result.text:
         raise RuntimeError("新版作业列表访问被拒绝")
-    return parse_new_homework_list(result.text)
+    return result.text, page_url
+
+
+def fetch_new_homework_list(client, course: dict) -> dict:
+    """保留列表查询接口，不向调用方返回签名参数。"""
+    page, _ = fetch_work_page(client, course)
+    return parse_new_homework_list(page)
 
 
 _SECTION = re.compile(
@@ -146,7 +152,7 @@ def parse_reviewed_homework(page: str, item: dict) -> dict:
 def read_reviewed_homework(client, item: dict) -> dict:
     """仅 GET 学生已批阅页面，不生成提交/领卷/暂存请求。"""
     if not item.get("reviewed") or not item.get("url"):
-        raise RuntimeError("该条尚无可见的已批阅作业页面，暂不读取未交作业试卷")
+        raise RuntimeError("该条尚无可见的已批阅作业页面，待做简答可用 read_pending_homework(course, work_id)")
     url = str(item["url"])
     if not url.startswith(_REVIEW_ROOT + "selectWorkQuestionYiPiYue?"):
         raise ValueError("该详情链接不属于允许读取的官方已批阅页面")

@@ -9,8 +9,9 @@ import { tokenHandler } from "@modelcontextprotocol/sdk/server/auth/handlers/tok
 import { clientRegistrationHandler } from "@modelcontextprotocol/sdk/server/auth/handlers/register.js";
 import { revocationHandler } from "@modelcontextprotocol/sdk/server/auth/handlers/revoke.js";
 import { requireBearerAuth } from "@modelcontextprotocol/sdk/server/auth/middleware/bearerAuth.js";
-import { OwnerOAuthProvider, SCOPE } from "./provider.mjs";
+import { OwnerOAuthProvider, SCOPE, WRITE_SCOPE } from "./provider.mjs";
 
+const writes = new Set(["save_homework_draft", "submit_homework"]);
 const DOWNLOAD_DIR = "/opt/mcp/xuexitong-cli/downloads";
 const cleanFilename = (value, suffix = "") => {
   const result = String(value || "").replace(/[/\\\x00-\x1f]/g, "_").replace(/^\.+/, "").slice(0, 120);
@@ -59,7 +60,7 @@ export function createGateway({ publicUrl, upstreamUrl, database, password }) {
   app.disable("x-powered-by");
   app.set("trust proxy", 1);
   const oauth = "/xuexitong/oauth";
-  const metadata = createOAuthMetadata({ provider, issuerUrl: issuer, scopesSupported: [SCOPE] });
+  const metadata = createOAuthMetadata({ provider, issuerUrl: issuer, scopesSupported: [SCOPE, WRITE_SCOPE] });
   for (const [key, path] of Object.entries({
     authorization_endpoint: "authorize", token_endpoint: "token",
     registration_endpoint: "register", revocation_endpoint: "revoke"
@@ -90,7 +91,7 @@ export function createGateway({ publicUrl, upstreamUrl, database, password }) {
   app.get("/.well-known/oauth-authorization-server/xuexitong", (_req, res) => res.json(metadata));
   app.get("/.well-known/oauth-protected-resource/xuexitong/mcp", (_req, res) => res.json({
     resource: resource.href, authorization_servers: [issuer.href],
-    scopes_supported: [SCOPE], resource_name: "学习通 MCP"
+    scopes_supported: [SCOPE, WRITE_SCOPE], resource_name: "学习通 MCP"
   }));
   app.get("/healthz", (_req, res) => res.json({ ok: true, service: "xuexitong-oauth-gateway" }));
   const authenticate = requireBearerAuth({
@@ -99,8 +100,15 @@ export function createGateway({ publicUrl, upstreamUrl, database, password }) {
   });
   const proxy = async (req, res) => {
     let requestBody = req.body;
+    if (Array.isArray(requestBody)) return res.status(400).json({ error: "batch_not_supported" });
     if (requestBody?.method === "tools/call") {
       const name = requestBody.params?.name;
+      if (typeof name !== "string") return res.status(400).json({ error: "invalid_tool_name" });
+      if (writes.has(name) && !req.auth?.scopes?.includes(WRITE_SCOPE)) {
+        const challenge = 'Bearer error="insufficient_scope", scope="' + SCOPE + ' ' + WRITE_SCOPE +
+          '", resource_metadata="' + getOAuthProtectedResourceMetadataUrl(resource) + '"';
+        return res.status(403).set("WWW-Authenticate", challenge).json({ error: "insufficient_scope" });
+      }
       if (name === "login") {
         return res.json({ jsonrpc: "2.0", id: requestBody.id ?? null,
           error: { code: -32601, message: "Remote login is disabled. Server credentials are managed locally." } });
@@ -152,7 +160,7 @@ export function createGateway({ publicUrl, upstreamUrl, database, password }) {
           if (!packet?.result?.tools) return packet;
           packet.result.tools = packet.result.tools.filter(t => t.name !== "login");
           for (const tool of packet.result.tools) {
-            const securitySchemes = [{ type: "oauth2", scopes: [SCOPE] }];
+            const securitySchemes = [{ type: "oauth2", scopes: writes.has(tool.name) ? [SCOPE, WRITE_SCOPE] : [SCOPE] }];
             tool.securitySchemes = securitySchemes;
             tool._meta = { ...tool._meta, securitySchemes };
             if (tool.name === "download_material" || tool.name === "export_schedule_ics") {

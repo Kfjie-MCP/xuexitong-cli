@@ -22,8 +22,14 @@ Service management:
 
 Keep passwords, cookies, and OAuth DB out of Git.
 
+The default grant is xuexitong:read. After refreshing tools, grant both xuexitong:read and xuexitong:homework:write to save or submit text-only homework. Existing refresh tokens cannot add scopes. Authorize again and check that the consent page explicitly includes homework submission. Read and preview remain available with read scope alone. Deploy the updated gateway before the Python backend and keep the backend on loopback.
+
 
 Course Materials tab: FIRST call `read_material_original(course, data_id=...)` to return the full original PPTX/PDF (up to 512 MiB server configured, subject to actual MCP client compatibility). The ChatGPT host uses `resources/read` on the authenticated connection. Only if the host cannot accept the complete resource, use `read_material_text` for page-by-page text or `read_material_slide_part` for <=19 MiB PPTX chunks. The original always remains intact; no LibreOffice or format conversion.
+
+Classroom activity attachments are different from the Materials tab. Example: `list_classroom_files(course,date="2026-12-20",keyword="总复习")`; then `read_classroom_file(course,date="2026-12-20",file_keyword="总复习-要点.pptx")` returns a native complete-file resource_link. Read via authenticated MCP resources/read. If classroom IP restrictions prevent discovery, report the failure explicitly instead of claiming success.
+
+Personal cloud drive files (distinct from classroom/materials/chapters): `list_pan_files(folder_id="")` lists root files and IDs. Call `read_pan_file(file_name="第二章细胞.pptx")` or `read_pan_file(file_id="...", folder_id="...")` for subfolders. The tool validates current-user directory membership, downloads the original Office file from a trusted Chaoxing CDN, and returns an authenticated MCP resource_link; call resources/read to obtain the original bytes. Do not confuse this with a server-only save or publish external CDN URLs. One response completes and closes normally; the MCP session remains reusable.
 
 Chapter embedded material tools (not course materials tab):
 - list_chapter_resources(course, chapter="", offset=0, limit=5, file_keyword="", refresh=False): verified chapter catalog and complete per-chapter attachment listing are cache-first (6 hours); force refresh=True to detect new or deleted materials.

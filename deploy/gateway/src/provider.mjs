@@ -6,6 +6,7 @@ import { dirname } from "node:path";
 import { InvalidGrantError, InvalidRequestError, InvalidScopeError, InvalidTokenError } from "@modelcontextprotocol/sdk/server/auth/errors.js";
 
 export const SCOPE = "xuexitong:read";
+export const WRITE_SCOPE = "xuexitong:homework:write";
 const now = () => Math.floor(Date.now() / 1000);
 const random = () => randomBytes(32).toString("base64url");
 const hash = value => createHash("sha256").update(value).digest("hex");
@@ -44,7 +45,8 @@ export class OwnerOAuthProvider {
     if (resource && resource.toString() !== this.resource) throw new InvalidRequestError("Unexpected MCP resource");
   }
   checkScopes(scopes = [SCOPE]) {
-    if (scopes.some(scope => scope !== SCOPE)) throw new InvalidScopeError("Only xuexitong:read is supported");
+    if (scopes.some(scope => ![SCOPE, WRITE_SCOPE].includes(scope))) throw new InvalidScopeError("Unknown scope");
+    if (scopes.includes(WRITE_SCOPE) && !scopes.includes(SCOPE)) throw new InvalidScopeError("Homework write requires read");
     return scopes.length ? scopes : [SCOPE];
   }
 
@@ -62,6 +64,8 @@ export class OwnerOAuthProvider {
     return sendAuthorizationPage(res, {
       service: "xuexitong", request: grant ? request : "",
       clientName: grant?.clientName || "MCP 客户端",
+      connectionName: grant?.scopes?.includes(WRITE_SCOPE) ? "学习通（可读取、暂存及正式提交作业）" : "学习通（只读）",
+      accountLabel: grant?.scopes?.includes(WRITE_SCOPE) ? "允许修改及提交本人作业" : "只读",
       redirectUri: grant?.redirectUri,
       expiresAt: grant?.requestExpiresAt || 0,
       error: grant ? error : "request_expired",

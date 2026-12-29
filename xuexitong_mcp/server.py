@@ -7,16 +7,19 @@
 from __future__ import annotations
 
 import functools
+import json
 import os
 from datetime import datetime, timedelta
+from typing import Literal
 
 from mcp.server.fastmcp import FastMCP
+from mcp.types import ToolAnnotations
 
-from .client import (ChaoxingClient, strip_tags, week_in_schedule, ms_to_date)
+from .client import (_TZ_CN, ChaoxingClient, strip_tags, week_in_schedule, ms_to_date)
 from . import __version__
 
 mcp = FastMCP("xuexitong", instructions=(
-    "学习通（超星）只读 MCP：课表、课程、作业、考试、通知、资料区、章节任务点内嵌课件。"
+    "学习通（超星）MCP：课表、课程、作业、考试、通知、资料区、章节任务点内嵌课件。"
     "【重要：给 ChatGPT 直接读取课件】用户提出“打开、获取、下载到聊天、上传给 GPT、讲解、"
     "总结、阅读某节 PPT/PPTX/PDF”等请求时，已知课程名和章节名就直接调用 "
     "read_chapter_original(course, chapter)，不必先查询 objectid；"
@@ -41,17 +44,25 @@ mcp = FastMCP("xuexitong", instructions=(
     "download_chapter_resource 和 download_material 仅保存到 MCP 服务器，"
     "不能让 ChatGPT 直接阅读，除非用户明确要求“保存到服务器”才用。"
     "章节教学视频旁的 PPT 属于章节任务点，不属于课程资料区。"
-    "用户询问课程作业的具体题目时，先调用 list_homework(course)，"
+    "个人云盘文件先 list_pan_files(folder_id)，再 read_pan_file(file_name或file_id,folder_id)；"
+    "read_pan_file 通过 MCP resource_link + resources/read 直接完整交付 GPT，"
+    "不只是保存到服务器，不要默认分页或转换。"
+
+    "用户询问作业题目时先 list_homework(course)。待做简答题用 read_pending_homework(course, work_id)。草稿和正式提交分开，先 preview_homework 核对，再按用户明确的写入意图使用票据。"
     "用户询问某门课程已完成考试、查看试卷详情、自己的答案或解析时，"
     "先调用 list_course_exams(course)，再调用 read_exam_paper(course,index)；"
     "试卷中标有公式图片时用 read_exam_image(course,index,question_no) 获取原图；"
     "原 list_exams 仅为旧全校聚合，不能代替课程考试。"
 
-    "再用 read_homework_questions(course,index) 阅读可见已批阅试卷，"
+    "用 read_homework_questions(course,index) 阅读可见已批阅试卷，"
     "不要把作业列表显示的题目标题当作完整题干。"
     "用户要求查询课上的答题、问卷、随堂练习、主题讨论活动标题时，"
     "优先调用 list_classroom_activities(course,kind)，不用进入作业系统；"
     "此接口只提供活动标题与日期，不代表拿到了题干、选项或答案。"
+    "课堂活动在12月20日等日期发布的PPT/附件使用 "
+    "list_classroom_files(course,date) → read_classroom_file(course,date,file_keyword)，"
+    "它不同于资料区 read_material_original，优先整份原件经 resources/read 交付。"
+
     "阅读章节讨论题原文请调用 list_chapter_tasks(course,chapter,kind=讨论) "
     "或 read_task_content(course,chapter)，支持直接填第六章；"
     "可见的是题干和作答要求，未开放回帖和测验选项接口。"
@@ -61,7 +72,7 @@ mcp = FastMCP("xuexitong", instructions=(
     "用户询问临期通知、即将截止、近期待办、快到期任务时，"
     "优先调用 list_near_deadline_tasks() 读取学习通官方学习规划；"
     "官方聚合约每四小时刷新，不代表实时完整的所有任务；"
-    "只读；无签到、刷课、答题等写入功能。服务端已配置学习通登录凭据。"
+    "无签到或刷课功能。服务端已配置学习通登录凭据。"
 ))
 
 
@@ -426,10 +437,14 @@ def get_mcp_capabilities() -> str:
         ("课程概览/关键词", "get_course_snapshot / search_course_content"),
         ("章节文件直接读", "read_chapter_original(course,chapter)"),
         ("资料区文件直接读", "read_material_original(course,file_keyword或data_id)"),
+        ("个人云盘文件直接读", "list_pan_files(folder_id) → read_pan_file(file_name或file_id,folder_id)"),
+        ("课堂活动附件直接读", "list_classroom_files(course,date) → read_classroom_file(course,date,file_keyword)"),
         ("原件读取失败时回退到正文", "read_material_text(course,data_id,start_page)"),
         ("原件读取失败时回退到分片", "read_material_slide_part(course,data_id,start_slide)"),
         ("课程考试及已完成试卷", "list_course_exams → read_exam_paper → 可选 read_exam_image"),
         ("章节讨论完整题干", "read_task_content(course,chapter)"),
+        ("待做纯文字简答", "list_homework → read_pending_homework(course,work_id)"),
+        ("作业写入", "preview_homework → 明确确认后 save_homework_draft 或 submit_homework，远程需 xuexitong:homework:write"),
         ("已批阅作业题干", "list_homework → read_homework_questions"),
         ("通知全文", "list_notices → read_notice_full_text"),
         ("临期任务", "list_near_deadline_tasks()"),
@@ -437,7 +452,7 @@ def get_mcp_capabilities() -> str:
         ("本地状态", "get_mcp_health()"),
     ]
     lines = [
-        f"学习通 MCP：已注册 {len(names)} 个工具（只读学生内容查询）；",
+        f"学习通 MCP：已注册 {len(names)} 个工具（普通简答作业写入需授权）；",
         "主要使用流程：",
     ]
     for label, path in workflows:
@@ -451,7 +466,7 @@ def get_mcp_capabilities() -> str:
         "图片 20 MiB；这是服务端对照 ChatGPT 上传规格的配置，"
         "并不证明所有 MCP 客户端都能接收该大小。"
         "备用分片≤19 MiB；目录扫描≤4 层；课程同名需 clazzid；",
-        "未实现：未交作业领卷、讨论区学生回帖、被限制的成绩接口；"
+        "未实现：混合题型或附件作业写入、讨论区学生回帖、被限制的成绩接口；"
         "不提供签到、刷课、自动答题或发帖。",
     ])
     return "\n".join(lines)
@@ -691,6 +706,57 @@ def read_material_original(
 
 # ---------------------------------------------------------------- 作业 / 考试 / 章节
 
+def _homework_result(fn, *args):
+    """避免将签名、验证字段、答案或网络异常原文写入错误消息。"""
+    from .homework_edit import HomeworkError
+    try:
+        return json.dumps(fn(_client(), *args), ensure_ascii=False)
+    except HomeworkError as exc:
+        return str(exc)
+    except Exception:
+        return "作业操作未获确认，请在学习通检查状态，勿重复写入。"
+
+
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+def read_pending_homework(course: str, work_id: str) -> str:
+    """查看本人新版待做的纯文字简答作业。用 list_homework 的 work_id，不是序号。
+    访问作答页可能记录打开状态。不暂存、不提交。返回题目 id、已有草稿和 revision。
+    """
+    from .homework_edit import dispatch
+    return _homework_result(dispatch, course, work_id)
+
+
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+def preview_homework(course: str, work_id: str, revision: str, answers: dict[str, str],
+                     action: Literal["draft", "submit"]) -> str:
+    """仅预览，不向学习通写入。先 read_pending_homework，再按题目 id 提供全卷非空纯文本答案。
+    draft 是暂存，submit 为正式提交。向用户展示标题和本次全部改动，核实意图后再写入。
+    ticket 仅供对应操作使用，十分钟内有效。不要向用户显示票据。
+    """
+    from .homework_edit import dispatch
+    return _homework_result(dispatch, course, work_id, (revision, answers, action))
+
+
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True,
+                                      idempotentHint=False, openWorldHint=True))
+def save_homework_draft(ticket: str, confirm: bool = False) -> str:
+    """覆盖学习通整份作业草稿，不正式提交。需本人明确要求暂存、draft 预览票据、confirm=true。
+    结果不明时先查看平台状态，不自动重试。
+    """
+    from .homework_edit import execute
+    return _homework_result(execute, ticket, "draft", confirm)
+
+
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True,
+                                      idempotentHint=False, openWorldHint=True))
+def submit_homework(ticket: str, confirm: bool = False) -> str:
+    """正式提交学习通作业，可能无法撤回。仅在本人确认预览内容并明确要求提交后，
+    使用 submit 预览票据及 confirm=true。不得将暂存或撰写请求当作提交授权。不得自动重试。
+    """
+    from .homework_edit import execute
+    return _homework_result(execute, ticket, "submit", confirm)
+
+
 @mcp.tool()
 def list_homework(course: str) -> str:
     """查询某门课的作业列表（序号/作业名/提交状态/完成进度）。
@@ -711,13 +777,27 @@ def list_homework(course: str) -> str:
     if data["progress"]:
         lines.append(f"完成进度: {data['progress'][0]}/{data['progress'][1]}")
     for it in data["items"]:
-        lines.append(f"{it['index']:>2}. {it['title']} | {it['status'] or '状态未知'}")
+        extra = f" | work_id={it['work_id']}" if it.get('work_id') else ""
+        if it.get("deadline"):
+            extra += f" | 截止 {it['deadline']}"
+        lines.append(f"{it['index']:>2}. {it['title']} | {it['status'] or '状态未知'}{extra}")
     if not data["items"]:
         lines.append("（本课程暂无作业）")
     else:
         lines.append("提示：截止时间/得分使用 get_homework_detail(course, index)；"
-                     "已批阅作业的实际题干使用 read_homework_questions(course, index)。")
+                     "已批阅作业用 read_homework_questions(course, index)，待做简答题用 read_pending_homework(course, work_id)。")
     return "\n".join(lines)
+
+
+def _past_deadline(value):
+    """只在学习通截止时间明确早于当前北京时间时标注已截止。"""
+    try:
+        end = datetime.fromisoformat(str(value))
+    except ValueError:
+        return False
+    if end.tzinfo is None:
+        end = end.replace(tzinfo=_TZ_CN)
+    return end <= datetime.now(_TZ_CN)
 
 
 @mcp.tool()
@@ -732,6 +812,14 @@ def get_homework_detail(course: str, index: int) -> str:
         found = s.find_course(course)
         if not found:
             return f"未找到包含「{course}」的课程，请用 list_courses 查看课名"
+        items = s.fetch_homework(found)["items"]
+        if 1 <= index <= len(items):
+            item = items[index - 1]
+            if item.get("source") == "vc1" and not item.get("reviewed"):
+                return (f"《{found['name']}》作业 {index}：{item['title']}\n"
+                        f"状态：{item['status']} | work_id={item['work_id']}\n"
+                        f"作答时间：{item['start_time'] or '?'} 至 {item['deadline'] or '?'}\n"
+                        "待做纯文字简答可用 read_pending_homework(course, work_id)。")
         d = s.fetch_homework_detail(found, index)
     except IndexError as e:
         return str(e) + "，请先调用 list_homework 查看有效序号"
@@ -745,7 +833,7 @@ def get_homework_detail(course: str, index: int) -> str:
         lines.append(f"满分: {d['full_score']}")
     if d["start_time"] or d["deadline"]:
         lines.append(f"作答时间: {d['start_time'] or '?'} 至 {d['deadline'] or '?'}"
-                     + ("（已截止）" if d["deadline"] else ""))
+                     + ("（已截止）" if _past_deadline(d["deadline"]) else ""))
     if d["score"] is not None:
         lines.append(f"得分: {d['score']}")
     if d.get("question_text"):
@@ -785,7 +873,7 @@ def read_homework_questions(course: str, index: int) -> str:
     先调用 list_homework(course) 查看序号，再调用本工具；对新版
     /work/getAllWork 列表内已完成/已批阅的作业，用官方
     selectWorkQuestionYiPiYue 的 GET 页面提取真实题干，不需旧 workEnc。
-    尚未提交或老师未展示题目的作业会明确报不可读，不猜测题干或答案。
+    待做简答请另用 read_pending_homework(course, work_id)。
     全程只读、不领卷、不提交、不暂存、不更改学习进度。
     """
     try:
@@ -804,7 +892,7 @@ def read_homework_questions(course: str, index: int) -> str:
         if not body:
             return (
                 "这份作业的当前详情页未返回可识别题干。"
-                "已批阅作业请检查老师是否允许查看，未提交作业暂不支持只读领卷。"
+                "已批阅作业请检查老师是否允许查看，待做简答题请用 read_pending_homework(course, work_id)。"
             )
         head = [
             f"《{found['name']}》作业 {i}：{d['title']}",
@@ -1219,8 +1307,8 @@ def read_notice_full_text(keyword: str = "", index: int = 1,
 
 @mcp.tool()
 def list_pan_files(folder_id: str = "") -> str:
-    """列出个人云盘文件。不传 folder_id 返回根目录；文件夹条目带 id，
-    以该 id 作为 folder_id 再调本工具即可进入子文件夹。"""
+    """列出个人云盘文件及文件 ID。不传 folder_id 为根目录；文件夹条目带 ID，
+    以该 ID 作为 folder_id 下钻。读取原件请用 read_pan_file。"""
     s = _client()
     lg = s.ensure_login()
     if not lg.ok:
@@ -1232,7 +1320,7 @@ def list_pan_files(folder_id: str = "") -> str:
     lines = [f"个人云盘（{data['where']}，共 {data['total']} 项）:"]
     for it in data["items"]:
         if it["kind"] == "file":
-            lines.append(f"[文件] {it['name']} | {it['size']}")
+            lines.append(f"[文件] {it['name']} | {it['size']} | file_id={it['id']}")
         else:
             lines.append(f"[文件夹] {it['name']} → 再调本工具: folder_id={it['id']}")
     if not data["items"]:
@@ -1241,6 +1329,45 @@ def list_pan_files(folder_id: str = "") -> str:
 
 
 
+
+
+
+
+@mcp.tool(structured_output=False, annotations=ToolAnnotations(readOnlyHint=True))
+def read_pan_file(
+    file_name: str = "", file_id: str = "", folder_id: str = "",
+):
+    """从学习通个人云盘下载完整原件并直接交给 GPT（非仅保存到服务器）。
+
+    例如 read_pan_file(file_name="第二章细胞.pptx")；
+    也可通过 list_pan_files 取得 file_id，并调用 read_pan_file(file_id=...)。
+    根目录不填 folder_id；子文件夹先用 list_pan_files(folder_id) 查看，
+    读取时再传 folder_id 和文件名/ID。只允许读取当前账号云盘目录树中
+    已确认的文件，不能给任意 objectId 或自定义 URL。
+    完整 PPTX、PDF、DOCX 等通过 MCP resource_link + resources/read 交付，
+    默认不拆分、不转 PDF；文档/演示文稿最大 512 MiB（客户端兼容性另论）。
+    72 小时缓存，短期资源票据。流式下载且连接关闭、原件校验、课程无写入。
+    """
+    from mcp.types import CallToolResult, TextContent
+    from .pan_native import read_pan_file_as_resource
+
+    try:
+        cli = _client()
+        auth = cli.ensure_login()
+        if not auth.ok:
+            raise RuntimeError(auth.msg)
+        return read_pan_file_as_resource(
+            cli, file_name=file_name, file_id=file_id, folder_id=folder_id,
+        )
+    except Exception as exc:
+        return CallToolResult(
+            content=[TextContent(
+                type="text",
+                text="云盘原始文件读取失败：" + _fmt(exc) +
+                "。请先通过 list_pan_files 查询准确文件名、文件 ID 和文件夹 ID。"
+            )],
+            isError=True,
+        )
 
 
 @mcp.tool()
@@ -1297,6 +1424,96 @@ def list_classroom_activities(
         return "\n".join(lines)
     except Exception as exc:
         return "查询课堂活动失败：" + _fmt(exc)
+
+
+
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+def list_classroom_files(
+    course: str, date: str = "", keyword: str = "",
+    activity_id: str = "", refresh: bool = False,
+) -> str:
+    """列出本课程课堂活动中发布的 PPTX/PDF/DOCX 等可下载附件（不是资料区）。
+
+    例如 list_classroom_files(course="智能传感与检测技术",date="2026-12-20",
+    keyword="总复习")。使用课程活动列表和官方活动详情校验文件归属，
+    返回文件名、活动 ID/标题/时间；不给外链。不自动读取全部课程。
+    最多检查30条匹配活动；平台限制活动接口/IP时明确报错，不绕过封禁。
+    要把原文件交给 GPT，调用 read_classroom_file(course,date,file_keyword)。
+    """
+    from .classroom_files import list_classroom_files as find_files
+    try:
+        cli = _client()
+        auth = cli.ensure_login()
+        if not auth.ok:
+            raise RuntimeError(auth.msg)
+        found = cli.find_course(course)
+        if not found:
+            raise ValueError("未找到课程，请用 search_courses 确认教学班")
+        rows = find_files(
+            cli, found, date=date, keyword=keyword, activity_id=activity_id,
+            refresh=refresh,
+        )
+        lines = [f"《{found['name']}》课堂活动文件：匹配 {len(rows)} 个。"]
+        for i, item in enumerate(rows, 1):
+            lines.append(
+                f"{i}. 《{item['name']}》 | 活动：{item['activity_title']} | "
+                f"时间：{item['activity_time'] or '未知'} | "
+                f"activity_id={item['activity_id']}"
+            )
+        if not rows:
+            lines.append("已访问的活动中没有发现可下载文件；"
+                         "不代表平台没有更多附件或资料区文件。")
+        lines.append(
+            "直接交付原始文件：read_classroom_file(course=课名,"
+            "date=YYYY-MM-DD,file_keyword=完整文件名)。"
+        )
+        return "\n".join(lines)
+    except Exception as exc:
+        return "查询课堂活动附件失败：" + _fmt(exc)
+
+
+@mcp.tool(structured_output=False, annotations=ToolAnnotations(readOnlyHint=True))
+def read_classroom_file(
+    course: str, date: str = "", file_keyword: str = "",
+    activity_id: str = "", refresh: bool = False,
+):
+    """把课程课堂活动中的原始附件直接传给 GPT（例如12月20日总复习PPT）。
+
+    与资料区 read_material_original、章节 read_chapter_original 不同，
+    这是第三种来源：课堂活动/课程通知所附文件。
+    例如 read_classroom_file(course="智能传感与检测技术",
+    date="2026-12-20",file_keyword="总复习-要点.pptx")。
+    从本人可见活动确定文件归属，只通过超星可信 CDN 流式下载并校验原件，
+    使用 MCP resource_link + resources/read 交付完整文件，缓存72小时，
+    默认不拆分、不转 PDF。支持类型按原生文件限制（文档最高512 MiB）。
+    如果课堂活动 API 被 IP 风控限制，不尝试切换出口、规避封禁或自动重试。
+    全程不签到、不答题、不提交、不标记已读。
+    """
+    from mcp.types import CallToolResult, TextContent
+    from .classroom_files import read_classroom_file_as_resource
+    try:
+        cli = _client()
+        auth = cli.ensure_login()
+        if not auth.ok:
+            raise RuntimeError(auth.msg)
+        found = cli.find_course(course)
+        if not found:
+            raise ValueError("未找到课程，请先 search_courses")
+        return read_classroom_file_as_resource(
+            cli, found, date=date, file_keyword=file_keyword,
+            activity_id=activity_id, refresh=refresh,
+        )
+    except Exception as exc:
+        return CallToolResult(
+            content=[TextContent(
+                type="text",
+                text="课堂活动原始文件获取失败：" + _fmt(exc) +
+                "。课堂活动附件与资料区是不同来源；如果活动接口受到 IP 风控，"
+                "应使用学习通官方客户端核实，不能假设文件不存在。"
+            )],
+            isError=True,
+        )
+
 
 # ---------------------------------------------------------------- 章节任务点内嵌文件（区别于课程“资料区”）
 

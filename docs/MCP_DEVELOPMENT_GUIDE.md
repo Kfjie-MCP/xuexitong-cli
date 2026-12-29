@@ -1,7 +1,7 @@
 # 学习通 MCP 扩展开发指南（2026-11-23）
 
 目标：统一“定位课程 → 读取元数据 → 读取完整内容/原文件 → 返回给 GPT”
-的最短路径。现有工具 **37 个**，按领域拆分、面向新 GPT 会话自解释。
+的最短路径。工具清单以 get_mcp_capabilities 为准，按领域拆分、面向新 GPT 会话自解释。
 
 ## 一、最常用的工具流程
 
@@ -20,12 +20,16 @@
 | 第六章老师讨论题 | `read_task_content(course,chapter="第六章")` | iframe insertbbs 完整讨论正文 |
 | 已批阅作业的具体题目 | `list_homework(course)` + `read_homework_questions(course,index)` | 不领取未交试卷，不提交答案 |
 | 课程考试及已完成试卷详情 | `list_course_exams(course)` → `read_exam_paper(course,index)`，题图 `read_exam_image(course,index,question_no)` | 本人已完成试卷的题干、选项、我的答案、正确答案、解析和评分；长卷游标续读，原图经受信 CDN 直接送 GPT |
+| **课堂活动发放的附件** | `list_classroom_files(course,date="2026-12-20",keyword="总复习")` → `read_classroom_file(course,date,file_keyword)` | 与资料区/章节附件不同，按课程与活动归属校验，通过可信 CDN 获取完整原件，并经 MCP resources/read 交付。若课堂活动接口 IP 被封禁，不自动切换出口或重复访问 |
+| **个人云盘完整原件** | `list_pan_files(folder_id="")` → `read_pan_file(file_name="第二章细胞.pptx")` | 本人云盘文件列表中校验文件 ID 与 objectId，流式下载原始文件，通过 MCP resource_link + resources/read 完整交付。子文件夹指定 folder_id；文档/PPT 最高 512 MiB 服务端配置 |
 | 老师通知正文 | `read_notice_full_text(keyword,index=1)` | 原文段落 |
 | 原生临期任务 | `list_near_deadline_tasks()` | 平台聚合约 4 小时更新，非主动推送 |
 
 **用户要在 GPT 内阅读资料时，禁止优先调用服务器下载工具**
 `download_material` / `download_chapter_resource`。两者只用于明确要求保存到
 服务器的场景。内部 `xuexitong-file:///` URI 不是公网 URL，不应直接给用户。
+
+待做简答的读取、预览、暂存和提交见 README。远程授权分为只读和作业写入，后者需要同时拥有两个 scope。写工具不得复用 client.post 的自动重登与重试。开发时用离线表单，真实账号仅检查读取与预览，禁止用真实作业做写入测试。
 
 ## 二、核心分层
 
@@ -38,6 +42,8 @@
 - `material_text.py`：原始资料本地只读文字提取；PDF 使用服务器已有 `pdftotext/pdfinfo`，PPTX/DOCX 使用 Python 标准库 Office XML；不安装 LibreOffice、不产生转换文件。数学公式及图像可能丢失，需要原件核对。
 - `material_chunks.py`：仅在完整 MCP 资源无法被客户端读取时使用的兼容回退。生成 ≤19 MiB 的有效 OOXML PPTX 子集；超大视频仅在副本移除并保留封面。原件不变，无 LibreOffice。
 - `exam_review.py`：由课程 `stucoursemiddle` 的官方考试入口 GET 获取已完成学生试卷，仅允许当前 courseid/clazzid/cpi 匹配的 `reVersionPaperMarkContentNew` 只读详情链接，不允许传入任意 URL，也不读取未交试卷。考试列表 5 分钟、已解析试卷 10 分钟缓存；题图仅从完成试卷 HTML 官方 `p.cldisk.com` / `p.ananas.chaoxing.com` 引用获取，≤4MiB/图、严格校验重定向，使用 MCP `ImageContent` 原图直接送 GPT。
+- `classroom_files.py`：按指定日期/活动 ID 过滤学生可见活动列表，最多30条；只识别活动详情、嵌入的附件元数据及对应通知的文件 ID/超星 CDN 地址；原件流式写入临时缓存并校验签名，通过 MCP ResourceLink + resources/read 交付。遇课堂活动 IP 被封禁时明确报错。
+- `pan_native.py`：用本人云盘 `/opt/listres` 的文件 ID、objectId 与大小验证归属，子文件夹须从根目录可追溯。超星可信 CDN GET，较大文件优先使用受校验的 HTTP Range（逐段按 `Content-Range` 原样拼接、按原件大小检查），不支持 Range 时回退完整 GET；所有 HTTP 响应及时关闭。文件头检验、72 小时缓存、SHA-256 短期票据，最终通过 `resources/read` 向 GPT 交付一份完整原件，资源显示原始文件名。
 - `toolkit.py`：跨来源概览/检索，按来源独立捕捉错误，成功结果可缓存 5 分钟，空列表与网络错误严格区分。
 - `server.py`：仅做参数校验、选择适合的服务和简洁输出。`get_mcp_capabilities` 是可直接查询的工具目录。
 - `deploy/gateway/src/app.mjs`：有限 MCP 响应经 `pipeline` 正常结束；SSE `tools/list` 按事件增量转发，避免阻塞等候 EOF；客户端主动断开时 `AbortController.abort()` 取消上游读取，`finally` 清理监听器/超时器，正常复用 HTTP keep-alive / MCP 会话。
@@ -59,6 +65,8 @@
 
 ## 四、验收与部署
 
+作业回归运行 `.venv/bin/python tests/test_homework_edit.py` 和 `.venv/bin/python tests/test_homework_v2.py`。首次部署写工具前先更新并重启 OAuth 网关，验证授权范围后再启动新版后端。两项服务应一并重启，禁止旧版只读网关代理可写后端。
+
 进入服务器项目 `/opt/mcp/xuexitong-cli`：
 
 `.venv/bin/python tests/test_material_native.py`
@@ -71,6 +79,10 @@
 
 `.venv/bin/python tests/test_exam_review.py`
 
+`.venv/bin/python tests/test_pan_native.py`
+
+真实云盘 20.3 MiB PPTX 验证：`第二章细胞.pptx` 21,273,330 字节，CDN Range 读取并合并后 SHA-256 与 MCP 短期资源票据一致，无分页/格式转换。
+
 `.venv/bin/python tests/test_toolkit.py`
 
 `.venv/bin/python tests/run_tests.py`
@@ -81,7 +93,7 @@
 
 `git diff --check`
 
-`sudo systemctl restart xuexitong-mcp.service`
+`sudo systemctl restart xuexitong-mcp.service xuexitong-mcp-oauth.service`
 
 验证服务：`systemctl is-active xuexitong-mcp.service xuexitong-mcp-oauth.service nginx.service`。
 文件下载必须通过带 OAuth 鉴权的 MCP；旧公网文件下载路由应保持 404。
@@ -89,7 +101,7 @@
 
 ## 五、当前明确不承诺的能力
 
-- 未提交作业的试卷详情：不领卷、不暂存、不自动提交。
+- 新版待做作业仅支持普通纯文字简答题，混合题型、附件、改交和重做未开放。
 - 课程独立讨论区的帖子/回帖：接口仍需学生端只读验证。
 - 错题集、部分课程成绩、实时聊天：接口随版本变化，未经验证不注册“空”工具。
 - 旧版 `.ppt/.doc/.xls` 可以原样传输，但模型能否直接解析旧格式仍取决于客户端能力；服务器不会将它们转换成 PDF。

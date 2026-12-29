@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import threading
+import json
 import time
 from collections import Counter
 from datetime import datetime, timezone, timedelta
@@ -29,6 +30,11 @@ def normalize_activity(item: dict) -> dict:
     """只暴露学生能看到的活动元数据；不猜测不可见的选项和正确答案。"""
     code = int(item.get("activeType", item.get("type", -1)))
     extra = item.get("extraInfo")
+    if isinstance(extra, str) and len(extra) < 10000 and extra.strip().startswith("{"):
+        try:
+            extra = json.loads(extra)
+        except ValueError:
+            pass
     if code == 45 and isinstance(extra, dict) and extra.get("noticeId"):
         category = "课程通知"
     else:
@@ -46,6 +52,14 @@ def normalize_activity(item: dict) -> dict:
         "id": str(item.get("id") or item.get("activeId") or ""),
         "title": name[:250], "type_id": code, "type": category,
         "state": state, "start": date,
+        "notice_id": str(extra.get("noticeId") or "") if isinstance(extra, dict) else "",
+        # 仅保存在客户端内部缓存，渲染的活动列表不会输出原始数据或签名地址。
+        "extra_info": extra if isinstance(extra, (dict, list)) else {},
+        "attachments": {
+            "attachments": item.get("attachments"),
+            "attachment": item.get("attachment"),
+            "files": item.get("files"),
+        },
     }
 
 
@@ -70,6 +84,9 @@ def fetch_classroom_activities(client, course: dict, *, refresh: bool = False) -
     response.raise_for_status()
     data = response.json()
     if not isinstance(data, dict) or str(data.get("result")) != "1":
+        msg = str(data.get("errorMsg") or data.get("msg") or "") if isinstance(data, dict) else ""
+        if "IP" in msg.upper() and ("封禁" in msg or "禁止" in msg):
+            raise RuntimeError("课堂活动接口明确返回出口 IP 被限制；无需反复请求或切换代理")
         raise RuntimeError("学习通课堂活动接口未返回成功结果")
     payload = data.get("data")
     if not isinstance(payload, dict) or not isinstance(payload.get("activeList"), list):

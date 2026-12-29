@@ -1083,7 +1083,7 @@ class ChaoxingClient:
         return [it for it in items if match(it)][:limit]
 
     def fetch_pan_files(self, folder_id: str = "") -> dict:
-        """个人云盘文件列表：{where, total, items: [{kind,name,size,id}]}。
+        """个人云盘文件列表：{where,total,items:[{kind,name,size,id,objectid,size_bytes}]}。
 
         encstr/rootdir 每次会话都变，需从云盘首页提取。
         """
@@ -1107,7 +1107,9 @@ class ChaoxingClient:
                 size = it.get("filesize") or 0
                 size_h = f"{size / 1048576:.1f}MB" if size >= 1048576 else f"{size / 1024:.0f}KB"
                 items.append({"kind": "file", "name": it.get("name") or "?",
-                              "size": size_h, "id": str(it.get("id") or "")})
+                              "size": size_h, "id": str(it.get("id") or ""),
+                              "objectid": str(it.get("objectId") or ""),
+                              "size_bytes": int(size)})
             else:
                 items.append({"kind": "folder", "name": it.get("name") or "?",
                               "size": None, "id": str(it.get("id") or "")})

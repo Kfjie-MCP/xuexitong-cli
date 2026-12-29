@@ -1087,7 +1087,8 @@ if __name__ == "__main__":
                   "test_notice_content.py", "test_homework_v2.py",
                   "test_material_native.py", "test_toolkit.py", "test_material_text.py",
                   "test_material_chunks.py", "test_native_fullfile.py",
-                  "test_exam_review.py"):
+                  "test_exam_review.py", "test_classroom_files.py",
+                  "test_pan_native.py"):
         r = subprocess.run([sys.executable, os.path.join(here, extra)])
         rc = rc or r.returncode
     sys.exit(rc)
